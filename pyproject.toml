@@ -1,7 +1,7 @@
 [project]
 name = "media-loader"
 version = "0.1.0"
-description = "Cache-first media downloader API with yt-dlp, ffmpeg and byedpi"
+description = "Cache-first media downloader API with yt-dlp and ffmpeg"
 readme = "README.md"
 authors = [
     { name = "i-panov", email = "panov210@yandex.ru" }

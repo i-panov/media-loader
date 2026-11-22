@@ -10,11 +10,19 @@ from typing import Any, cast
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
+from media_loader.canonical import is_youtube_url
 from media_loader.config import Settings
 from media_loader.errors import LeaseLostError, UnsupportedMediaError
 from media_loader.progress import DownloadProgressTracker, ProgressReporter
 
 LOGGER = logging.getLogger(__name__)
+
+
+def player_clients_for(url: str, settings: Settings) -> tuple[str | None, ...]:
+    if not is_youtube_url(url):
+        return (None,)
+    return settings.youtube_player_clients
+
 
 _VIDEO_EXTENSIONS = {"mp4", "mkv", "webm", "mov", "avi", "flv", "m4v", "ts"}
 
@@ -340,7 +348,7 @@ def _base_options(
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
-        "socket_timeout": settings.direct_socket_timeout,
+        "socket_timeout": settings.ytdlp_socket_timeout,
         "retries": retries,
         "fragment_retries": fragment_retries,
         "extractor_retries": retries,

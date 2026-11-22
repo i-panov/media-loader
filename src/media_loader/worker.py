@@ -10,17 +10,15 @@ import time
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 import redis.asyncio as aioredis
 from arq import cron, func
 from arq.connections import RedisSettings
 
 from media_loader.auth import AUTH_NAMES_KEY
-from media_loader.canonical import host_key
 from media_loader.collections import CollectionStore
 from media_loader.config import Settings, get_settings
-from media_loader.domain_state import DomainState
 from media_loader.errors import (
     DiskFullError,
     DownloadFailedError,
@@ -29,13 +27,7 @@ from media_loader.errors import (
     UnsupportedMediaError,
 )
 from media_loader.metadata_db import MetadataDatabase
-from media_loader.netcheck import direct_available
 from media_loader.progress import ProgressReporter
-from media_loader.proxy_strategies import (
-    ProxyStrategyStore,
-    ensure_proxy_strategy,
-    is_proxy_strategy_error,
-)
 from media_loader.store import Store
 from media_loader.transcode import build_output_plan, probe_media, remux_to_mkv, run_ffmpeg
 from media_loader.utils import (
@@ -51,6 +43,7 @@ from media_loader.ytdlp import (
     download_source,
     is_retryable_error,
     metadata_to_dict,
+    player_clients_for,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -60,8 +53,6 @@ LOGGER = logging.getLogger(__name__)
 class AttemptResult:
     result: DownloadResult
     via_proxy: bool
-    proxy_strategy: str | None = None
-    player_client: str | None = None
 
 
 def _source_is_ready(source: dict[str, Any] | None) -> bool:
@@ -117,35 +108,21 @@ async def _fail_job(
     LOGGER.error("job %s failed: %s", job.get("request_key"), message)
 
 
-async def _download_with_fallback(
+async def _download_source(
     job: dict[str, Any],
     source_key: str,
     canonical_url: str,
-    host: str,
     temp_dir: Path,
     settings: Settings,
     store: Store,
-    domain_state: DomainState,
     reporter: ProgressReporter,
     cancel_event: threading.Event,
-    proxy_strategies: ProxyStrategyStore | None = None,
 ) -> AttemptResult:
-    if proxy_strategies is None:
-        proxy_strategies = ProxyStrategyStore(store.redis, settings)
-    mode = await domain_state.get_mode(host)
-    if mode == "proxy":
-        attempts: list[bool] = [True]
-    elif mode is None and not await direct_available(
-        canonical_url,
-        settings.direct_probe_timeout,
-    ):
-        await domain_state.set(host, "proxy", "direct TLS probe failed")
-        attempts = [True]
-    else:
-        attempts = [False, True]
+    proxy = settings.proxy_url or None
+    use_proxy = proxy is not None
     last_error: BaseException | None = None
-
-    for index, use_proxy in enumerate(attempts, start=1):
+    partial_failures = 0
+    for index, player_client in enumerate(player_clients_for(canonical_url, settings), start=1):
         job.update(
             stage="downloading",
             via_proxy=use_proxy,
@@ -162,182 +139,67 @@ async def _download_with_fallback(
         )
         if temp_dir.exists():
             await asyncio.to_thread(_clear_directory, temp_dir)
-        result: DownloadResult
-        selected_strategy: str | None = None
-        selected_client: str | None = None
-        if use_proxy:
-            try:
-                result, strategy = await _download_with_proxy_strategy(
-                    job,
-                    source_key,
-                    canonical_url,
-                    host,
-                    temp_dir,
-                    settings,
-                    store,
-                    proxy_strategies,
-                    reporter,
-                    cancel_event,
-                )
-            except (UnsupportedMediaError, LeaseLostError):
-                raise
-            except MediaLoaderError:
-                raise
-            except Exception as exc:
-                last_error = exc
-                if mode == "proxy" and (
-                    "connection refused" in str(exc).lower()
-                    or "name or service not known" in str(exc).lower()
-                ):
-                    await domain_state.delete(host)
-                raise DownloadFailedError(str(exc)) from exc
-            selected_strategy = str(strategy.get("strategy") or "")
-            selected_client = cast(str | None, strategy.get("player_client"))
-        else:
-            try:
-                result = await asyncio.to_thread(
-                    download_source,
-                    canonical_url,
-                    temp_dir,
-                    None,
-                    settings,
-                    reporter,
-                    source_key,
-                    fast_fail=True,
-                    cancel_event=cancel_event,
-                )
-            except (UnsupportedMediaError, LeaseLostError):
-                raise
-            except Exception as exc:
-                last_error = exc
-                if not is_retryable_error(exc):
-                    raise DownloadFailedError(str(exc)) from exc
-                LOGGER.warning("direct attempt failed for %s: %s", canonical_url, exc)
-                await domain_state.set(host, "proxy", f"direct failed: {exc}")
-                continue
-
-        await domain_state.set(
-            host,
-            "proxy" if use_proxy else "direct",
-            (
-                f"proxy download succeeded via {selected_strategy}"
-                if use_proxy
-                else "direct download succeeded"
-            ),
-        )
-        return AttemptResult(
-            result=result,
-            via_proxy=use_proxy,
-            proxy_strategy=selected_strategy or None,
-            player_client=selected_client,
-        )
-
-    raise DownloadFailedError(str(last_error) if last_error else "download failed")
-
-
-async def _download_with_proxy_strategy(
-    job: dict[str, Any],
-    source_key: str,
-    canonical_url: str,
-    host: str,
-    temp_dir: Path,
-    settings: Settings,
-    store: Store,
-    proxy_strategies: ProxyStrategyStore,
-    reporter: ProgressReporter,
-    cancel_event: threading.Event,
-) -> tuple[DownloadResult, dict[str, Any]]:
-    strategy = await proxy_strategies.get(host)
-    if strategy is None:
-        job.update(stage="probing_proxy")
-        await _save_job(store, job)
-        reporter.job(
-            str(job["request_key"]),
-            stage="probing_proxy",
-            percent=0,
-            _force=True,
-        )
-        strategy = await ensure_proxy_strategy(canonical_url, host, settings, proxy_strategies)
-
-    last_error: BaseException | None = None
-    for attempt in range(3):
-        job.update(
-            stage="downloading",
-            proxy_strategy=strategy.get("strategy"),
-            player_client=strategy.get("player_client"),
-        )
-        await _save_job(store, job)
-        reporter.job(
-            str(job["request_key"]),
-            stage="downloading",
-            percent=0,
-            _force=True,
-        )
-        if temp_dir.exists():
-            await asyncio.to_thread(_clear_directory, temp_dir)
         try:
             result = await asyncio.to_thread(
                 download_source,
                 canonical_url,
                 temp_dir,
-                str(strategy["proxy_url"]),
+                proxy,
                 settings,
                 reporter,
                 source_key,
                 fast_fail=False,
                 cancel_event=cancel_event,
-                player_client=cast(str | None, strategy.get("player_client")),
+                player_client=player_client,
             )
-            return result, strategy
+            return AttemptResult(
+                result=result,
+                via_proxy=use_proxy,
+            )
         except (UnsupportedMediaError, LeaseLostError):
             raise
         except Exception as exc:
             last_error = exc
-            if not is_proxy_strategy_error(exc):
-                raise
-            if attempt == 0:
+            if not is_retryable_error(exc):
+                raise DownloadFailedError(str(exc)) from exc
+            downloaded = await asyncio.to_thread(
+                reporter.source_downloaded_bytes,
+                source_key,
+            )
+            if downloaded > 0:
+                partial_failures += 1
+                if partial_failures >= 2:
+                    raise DownloadFailedError(str(exc)) from exc
                 LOGGER.warning(
-                    "transient proxy failure for %s, retrying same strategy: %s",
-                    host,
+                    "download for %s failed after %s bytes with player client %s; "
+                    "trying another client once",
+                    canonical_url,
+                    downloaded,
+                    player_client or "default",
+                )
+            else:
+                LOGGER.warning(
+                    "download failed for %s with player client %s: %s",
+                    canonical_url,
+                    player_client or "default",
                     exc,
                 )
-                continue
-            await proxy_strategies.delete(host)
-            if attempt == 1:
-                LOGGER.warning("proxy strategy failed for %s, probing another: %s", host, exc)
-                job.update(stage="probing_proxy")
-                await _save_job(store, job)
-                reporter.job(
-                    str(job["request_key"]),
-                    stage="probing_proxy",
-                    percent=0,
-                    _force=True,
-                )
-                strategy = await ensure_proxy_strategy(
-                    canonical_url,
-                    host,
-                    settings,
-                    proxy_strategies,
-                )
-                continue
-            raise
-    raise DownloadFailedError(str(last_error) if last_error else "proxy download failed")
+    if last_error is not None:
+        raise DownloadFailedError(str(last_error)) from last_error
+    raise DownloadFailedError("download failed")
 
 
 async def _store_source(
     job: dict[str, Any],
     source_key: str,
     canonical_url: str,
-    host: str,
     settings: Settings,
     store: Store,
-    domain_state: DomainState,
     reporter: ProgressReporter,
     metadata_db: MetadataDatabase,
     lock_name: str,
     lock_token: str,
     cancel_event: threading.Event,
-    proxy_strategies: ProxyStrategyStore | None = None,
 ) -> dict[str, Any]:
     temp_dir = Path(tempfile.mkdtemp(prefix=f"source-{source_key}-", dir=settings.tmp_dir))
     now = utcnow()
@@ -387,18 +249,15 @@ async def _store_source(
     await _save_job(store, job)
 
     try:
-        attempt = await _download_with_fallback(
+        attempt = await _download_source(
             job,
             source_key,
             canonical_url,
-            host,
             temp_dir,
             settings,
             store,
-            domain_state,
             reporter,
             cancel_event,
-            proxy_strategies,
         )
         downloaded = await probe_media(attempt.result.path, settings)
         if downloaded.has_video:
@@ -448,8 +307,6 @@ async def _store_source(
             available_qualities=list(meta.available_qualities),
             metadata_details=meta.details,
             via_proxy=attempt.via_proxy,
-            proxy_strategy=attempt.proxy_strategy,
-            player_client=attempt.player_client,
             attempts=int(job.get("attempts") or 1),
             error=None,
         )
@@ -475,8 +332,6 @@ async def _store_source(
             LOGGER.exception("failed to save metadata to SQLite")
         job.update(
             via_proxy=attempt.via_proxy,
-            proxy_strategy=attempt.proxy_strategy,
-            player_client=attempt.player_client,
             attempts=record["attempts"],
             title=title,
             duration=record["duration"],
@@ -533,12 +388,9 @@ async def ensure_source(
     canonical_url: str,
     settings: Settings,
     store: Store,
-    domain_state: DomainState,
     reporter: ProgressReporter,
     metadata_db: MetadataDatabase,
-    proxy_strategies: ProxyStrategyStore | None = None,
 ) -> dict[str, Any]:
-    host = host_key(canonical_url)
     deadline = time.monotonic() + settings.job_timeout
     while True:
         source = await store.get_source(source_key)
@@ -574,16 +426,13 @@ async def ensure_source(
                     job,
                     source_key,
                     canonical_url,
-                    host,
                     settings,
                     store,
-                    domain_state,
                     reporter,
                     metadata_db,
                     lock_name,
                     lock,
                     cancel_event,
-                    proxy_strategies,
                 )
             finally:
                 heartbeat.cancel()
@@ -721,10 +570,8 @@ async def _derive(
 async def _process_job(
     settings: Settings,
     store: Store,
-    domain_state: DomainState,
     metadata_db: MetadataDatabase,
     transcode_sem: asyncio.Semaphore,
-    proxy_strategies: ProxyStrategyStore,
     job: dict[str, Any],
 ) -> None:
     source_key = str(job["source_key"])
@@ -738,10 +585,8 @@ async def _process_job(
             canonical_url,
             settings,
             store,
-            domain_state,
             reporter,
             metadata_db,
-            proxy_strategies,
         )
         await store.mark_source_access(source_key)
         now = iso(utcnow())
@@ -779,10 +624,6 @@ async def process_request(
 ) -> None:
     settings: Settings = ctx["settings"]
     store: Store = ctx["store"]
-    domain_state: DomainState = ctx["domain_state"]
-    proxy_strategies = ctx.get("proxy_strategies")
-    if not isinstance(proxy_strategies, ProxyStrategyStore):
-        proxy_strategies = ProxyStrategyStore(store.redis, settings)
     transcode_sem: asyncio.Semaphore = ctx["transcode_sem"]
     metadata_db: MetadataDatabase = ctx["metadata_db"]
     job = await store.get_job(request_key)
@@ -797,10 +638,8 @@ async def process_request(
     await _process_job(
         settings,
         store,
-        domain_state,
         metadata_db,
         transcode_sem,
-        proxy_strategies,
         job,
     )
 
@@ -896,11 +735,7 @@ async def process_collection(
 ) -> None:
     settings: Settings = ctx["settings"]
     store: Store = ctx["store"]
-    domain_state: DomainState = ctx["domain_state"]
     collections: CollectionStore = ctx["collections"]
-    proxy_strategies = ctx.get("proxy_strategies")
-    if not isinstance(proxy_strategies, ProxyStrategyStore):
-        proxy_strategies = ProxyStrategyStore(store.redis, settings)
     transcode_sem: asyncio.Semaphore = ctx["transcode_sem"]
     metadata_db: MetadataDatabase = ctx["metadata_db"]
 
@@ -1001,10 +836,8 @@ async def process_collection(
             await _process_job(
                 settings,
                 store,
-                domain_state,
                 metadata_db,
                 transcode_sem,
-                proxy_strategies,
                 job,
             )
             processed = await store.get_job(request_key_value)
@@ -1075,8 +908,6 @@ async def startup(ctx: dict[str, Any]) -> None:
     ctx["settings"] = settings
     ctx["redis"] = redis
     ctx["store"] = Store(redis, settings)
-    ctx["domain_state"] = DomainState(redis, settings)
-    ctx["proxy_strategies"] = ProxyStrategyStore(redis, settings)
     ctx["collections"] = CollectionStore(redis, settings)
     ctx["metadata_db"] = MetadataDatabase(settings.metadata_db_path)
     ctx["transcode_sem"] = asyncio.Semaphore(settings.max_concurrent_transcodes)

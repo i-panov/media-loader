@@ -18,6 +18,8 @@ x-app: &app
   environment:
     TZ: ${SERVER_TIMEZONE:-Europe/Moscow}
   dns: *default-dns
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
   volumes:
     - ${HOST_DATA_DIR:-./data}:/data
     - ./config:/config:ro
@@ -26,31 +28,8 @@ x-app: &app
   depends_on:
     redis:
       condition: service_healthy
-    byedpi:
-      condition: service_started
 
 services:
-  byedpi:
-    image: media-loader-byedpi:local
-    build:
-      context: .
-      dockerfile: docker/byedpi.Dockerfile
-      args:
-        BYEDPI_VERSION: ${BYEDPI_VERSION:-0.17.3}
-        BYEDPI_COMMIT: ${BYEDPI_COMMIT:-}
-    environment:
-      BYEDPI_ARGS: ${BYEDPI_ARGS:---tlsrec 1+s}
-      BYEDPI_STRATEGIES_FILE: ${BYEDPI_STRATEGIES_FILE:-/config/byedpi-strategies.conf}
-      BYEDPI_BASE_PORT: ${BYEDPI_BASE_PORT:-1080}
-    dns: *default-dns
-    volumes:
-      - ./config:/config:ro
-    user: "1000:1000"
-    read_only: true
-    security_opt:
-      - no-new-privileges:true
-    restart: unless-stopped
-
   redis:
     image: redis:8.8.3-alpine
     command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]

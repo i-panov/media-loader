@@ -57,6 +57,7 @@ def test_healthcheck_failure(
 ) -> None:
     import asyncio
 
+    settings.proxy_url = "socks5://proxy.example:1080"
     database = MetadataDatabase(settings.metadata_db_path)
     asyncio.run(database.close())
 
@@ -82,4 +83,4 @@ def test_healthcheck_failure(
         healthcheck.main()
     error = capsys.readouterr().err
     assert "redis" in error
-    assert "byedpi" in error
+    assert "proxy" in error

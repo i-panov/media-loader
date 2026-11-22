@@ -20,14 +20,12 @@ from fastapi.staticfiles import StaticFiles
 from redis.exceptions import RedisError
 
 from media_loader.auth import authenticate_async
-from media_loader.canonical import canonicalize_url, host_key, request_key, source_key
+from media_loader.canonical import canonicalize_url, request_key, source_key
 from media_loader.collections import CollectionStore, SeriesCache, collection_key
 from media_loader.config import Settings, get_settings
-from media_loader.domain_state import DomainState
 from media_loader.errors import InvalidRequestError, MediaLoaderError
 from media_loader.metadata_db import MetadataDatabase
-from media_loader.netcheck import fetch_metadata_with_fallback
-from media_loader.proxy_strategies import ProxyStrategyStore
+from media_loader.netcheck import fetch_metadata
 from media_loader.quality import plan_quality, quality_height
 from media_loader.schemas import (
     AUDIO_FORMATS,
@@ -126,8 +124,6 @@ async def _status_payload(
         "tags": details.get("tags") or [],
         "categories": details.get("categories") or [],
         "via_proxy": bool(job.get("via_proxy")),
-        "proxy_strategy": job.get("proxy_strategy"),
-        "player_client": job.get("player_client"),
         "attempts": int(job.get("attempts") or 0),
         "error": job.get("error"),
         "error_code": job.get("error_code"),
@@ -961,8 +957,6 @@ def create_app(
         app.state.settings = app_settings
         app.state.redis = redis
         app.state.store = Store(redis, app_settings)
-        app.state.domain_state = DomainState(redis, app_settings)
-        app.state.proxy_strategies = ProxyStrategyStore(redis, app_settings)
         app.state.collections = CollectionStore(redis, app_settings)
         app.state.series_cache = SeriesCache(redis, app_settings)
         app.state.arq = pool
@@ -1043,16 +1037,17 @@ def create_app(
             checks["sqlite"] = "ok"
         except Exception:
             checks["sqlite"] = "error"
-        host, port = proxy_host_port(app_settings.proxy_url)
-        try:
-            async with asyncio.timeout(3):
-                reader, writer = await asyncio.open_connection(host, port)
-                del reader
-                writer.close()
-                await writer.wait_closed()
-            checks["byedpi"] = "ok"
-        except Exception:
-            checks["byedpi"] = "error"
+        if app_settings.proxy_url:
+            host, port = proxy_host_port(app_settings.proxy_url)
+            try:
+                async with asyncio.timeout(3):
+                    reader, writer = await asyncio.open_connection(host, port)
+                    del reader
+                    writer.close()
+                    await writer.wait_closed()
+                checks["proxy"] = "ok"
+            except Exception:
+                checks["proxy"] = "error"
         healthy = all(value == "ok" for value in checks.values())
         return JSONResponse(
             status_code=200 if healthy else 503,
@@ -1184,13 +1179,7 @@ def create_app(
                     metadata = None
                 if metadata is None:
                     try:
-                        meta = await fetch_metadata_with_fallback(
-                            canonical_url,
-                            host_key(canonical_url),
-                            app_settings,
-                            request.app.state.domain_state,
-                            request.app.state.proxy_strategies,
-                        )
+                        meta = await fetch_metadata(canonical_url, app_settings)
                     except MediaLoaderError as exc:
                         raise HTTPException(
                             status_code=exc.http_status, detail=exc.message

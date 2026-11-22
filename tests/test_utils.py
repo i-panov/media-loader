@@ -74,7 +74,10 @@ def test_atomic_move_replaces_directory(tmp_path: Path) -> None:
 
 
 def test_proxy_and_human_size() -> None:
-    assert proxy_host_port("socks5://byedpi:1080") == ("byedpi", 1080)
-    assert proxy_host_port("socks5://byedpi") == ("byedpi", 1080)
+    assert proxy_host_port("socks5://proxy.example:1080") == ("proxy.example", 1080)
+    assert proxy_host_port("socks5://proxy.example") == ("proxy.example", 1080)
+    assert proxy_host_port("socks5h://proxy.example") == ("proxy.example", 1080)
+    assert proxy_host_port("http://proxy.example") == ("proxy.example", 80)
+    assert proxy_host_port("https://proxy.example") == ("proxy.example", 443)
     assert human_size(0).startswith("0.0")
     assert human_size(1024**3).startswith("1.0")

@@ -96,7 +96,16 @@ def is_within(base: Path, candidate: Path) -> bool:
 def proxy_host_port(proxy_url: str) -> tuple[str, int]:
     parsed = urlsplit(proxy_url)
     host = parsed.hostname or "127.0.0.1"
-    return host, parsed.port or 1080
+    default_ports = {
+        "http": 80,
+        "https": 443,
+        "socks4": 1080,
+        "socks4a": 1080,
+        "socks5": 1080,
+        "socks5h": 1080,
+    }
+    port = parsed.port or default_ports.get(parsed.scheme.lower(), 1080)
+    return host, port
 
 
 def human_size(value: int) -> str:

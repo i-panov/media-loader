@@ -13,11 +13,9 @@ import redis.asyncio as aioredis
 
 import media_loader.worker as worker
 from media_loader.config import Settings
-from media_loader.domain_state import DomainState
 from media_loader.errors import DiskFullError, DownloadFailedError, LeaseLostError
 from media_loader.metadata_db import MetadataDatabase
 from media_loader.progress import ProgressReporter
-from media_loader.proxy_strategies import ProxyStrategyStore
 from media_loader.store import Store
 from media_loader.transcode import MediaInfo
 from media_loader.utils import iso, utcnow
@@ -163,136 +161,64 @@ async def test_fail_job_disk_full(tmp_path: Path, settings: Settings) -> None:
     await redis.aclose()
 
 
-async def test_download_with_fallback_cases(
+async def test_download_source_uses_configured_proxy(
     tmp_path: Path,
     settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = Store(redis, settings)
-    state = DomainState(redis, settings)
     reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
     calls: list[str | None] = []
 
-    async def direct_ok(url: str, timeout: int) -> bool:
-        del url, timeout
-        return True
-
-    async def direct_fail(url: str, timeout: int) -> bool:
-        del url, timeout
-        return False
-
-    async def fake_strategy(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        del args, kwargs
-        return {
-            "strategy": "default",
-            "proxy_url": str(settings.proxy_url),
-            "player_client": None,
-        }
-
     def download_ok(*args: Any, **kwargs: Any) -> DownloadResult:
+        del kwargs
         calls.append(args[2])
         return _result(tmp_path / "result.mkv")
 
-    monkeypatch.setattr(worker, "direct_available", direct_ok)
     monkeypatch.setattr(worker, "download_source", download_ok)
-    monkeypatch.setattr(worker, "ensure_proxy_strategy", fake_strategy)
     job = _job()
-    result = await worker._download_with_fallback(
+    result = await worker._download_source(
         job,
         "source1",
         "https://example.com/video",
-        "example.com",
         tmp_path,
         settings,
         store,
-        state,
         reporter,
         threading.Event(),
     )
     assert result.via_proxy is False
     assert calls == [None]
-    assert await state.get_mode("example.com") == "direct"
 
-    await state.delete("example.com")
+    settings.proxy_url = "socks5://proxy.example:1080"
     calls.clear()
-    monkeypatch.setattr(worker, "direct_available", direct_fail)
-    result = await worker._download_with_fallback(
+    result = await worker._download_source(
         job,
         "source1",
         "https://example.com/video",
-        "example.com",
         tmp_path,
         settings,
         store,
-        state,
         reporter,
         threading.Event(),
     )
     assert result.via_proxy is True
     assert calls == [settings.proxy_url]
-    assert await state.get_mode("example.com") == "proxy"
-
-    await state.set("example.com", "proxy", "already")
-    calls.clear()
-    result = await worker._download_with_fallback(
-        job,
-        "source1",
-        "https://example.com/video",
-        "example.com",
-        tmp_path,
-        settings,
-        store,
-        state,
-        reporter,
-        threading.Event(),
-    )
-    assert result.via_proxy is True
-    assert calls == [settings.proxy_url]
-
-    await state.delete("example.com")
-    monkeypatch.setattr(worker, "direct_available", direct_ok)
-    attempts = 0
-
-    def download_retry(*args: Any, **kwargs: Any) -> DownloadResult:
-        nonlocal attempts
-        attempts += 1
-        calls.append(args[2])
-        if attempts == 1:
-            raise RuntimeError("connection reset")
-        return _result(tmp_path / "result.mkv")
-
-    calls.clear()
-    monkeypatch.setattr(worker, "download_source", download_retry)
-    result = await worker._download_with_fallback(
-        job,
-        "source1",
-        "https://example.com/video",
-        "example.com",
-        tmp_path,
-        settings,
-        store,
-        state,
-        reporter,
-        threading.Event(),
-    )
-    assert result.via_proxy is True
-    assert calls == [None, settings.proxy_url]
 
     def download_permanent(*args: Any, **kwargs: Any) -> DownloadResult:
+        del args, kwargs
         raise RuntimeError("unsupported url")
 
     monkeypatch.setattr(worker, "download_source", download_permanent)
     with pytest.raises(DownloadFailedError):
-        await worker._download_with_fallback(
+        await worker._download_source(
             job,
             "source1",
             "https://example.com/video",
-            "example.com",
             tmp_path,
             settings,
             store,
-            state,
             reporter,
             threading.Event(),
         )
@@ -300,162 +226,102 @@ async def test_download_with_fallback_cases(
     await redis.aclose()
 
 
-async def test_proxy_strategy_retries_transient_error_without_reprobe(
+async def test_download_source_iterates_youtube_clients(
     tmp_path: Path,
     settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    settings.ytdlp_youtube_player_clients = "default,tv_embedded"
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = Store(redis, settings)
-    strategy_store = ProxyStrategyStore(redis, settings)
     reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
-    record = {
-        "host": "example.com",
-        "strategy": "default",
-        "proxy_url": str(settings.proxy_url),
-        "player_client": None,
-    }
-    await strategy_store.set("example.com", record)
-    attempts = 0
-    ensure_calls = 0
+    clients: list[str | None] = []
 
-    async def fake_ensure(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        nonlocal ensure_calls
-        ensure_calls += 1
-        return record
-
-    def fake_download(*args: Any, **kwargs: Any) -> DownloadResult:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
+    def download(*args: Any, **kwargs: Any) -> DownloadResult:
+        clients.append(kwargs.get("player_client"))
+        if len(clients) == 1:
             raise RuntimeError("connection reset by peer")
-        path = tmp_path / "result.mkv"
-        path.write_bytes(b"result")
-        return _result(path)
+        return _result(tmp_path / "result.mkv")
 
-    monkeypatch.setattr(worker, "ensure_proxy_strategy", fake_ensure)
-    monkeypatch.setattr(worker, "download_source", fake_download)
-    result, _ = await worker._download_with_proxy_strategy(
+    monkeypatch.setattr(worker, "download_source", download)
+    await worker._download_source(
         _job(),
         "source1",
-        "https://example.com/video",
-        "example.com",
+        "https://www.youtube.com/watch?v=abc",
         tmp_path,
         settings,
         store,
-        strategy_store,
         reporter,
         threading.Event(),
     )
-    assert result.path.name == "result.mkv"
-    assert attempts == 2
-    assert ensure_calls == 0
-    assert await strategy_store.get("example.com") is not None
+    assert clients == [None, "tv_embedded"]
     reporter.close()
     await redis.aclose()
 
 
-async def test_proxy_strategy_reprobes_after_two_transport_errors(
+async def test_download_source_allows_one_restart_after_partial_transfer(
     tmp_path: Path,
     settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    settings.ytdlp_youtube_player_clients = "default,tv_embedded"
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = Store(redis, settings)
-    strategy_store = ProxyStrategyStore(redis, settings)
     reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
-    old = {
-        "host": "example.com",
-        "strategy": "old",
-        "proxy_url": "socks5://old:1080",
-        "player_client": None,
-    }
-    new = {
-        "host": "example.com",
-        "strategy": "new",
-        "proxy_url": "socks5://new:1081",
-        "player_client": "tv_embedded",
-    }
-    await strategy_store.set("example.com", old)
-    proxy_urls: list[str] = []
-    attempts = 0
-    ensure_calls = 0
+    clients: list[str | None] = []
 
-    async def fake_ensure(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        nonlocal ensure_calls
-        ensure_calls += 1
-        assert await strategy_store.get("example.com") is None
-        await strategy_store.set("example.com", new)
-        return new
-
-    def fake_download(*args: Any, **kwargs: Any) -> DownloadResult:
-        nonlocal attempts
-        attempts += 1
-        proxy_urls.append(str(args[2]))
-        if attempts < 3:
+    def download(*args: Any, **kwargs: Any) -> DownloadResult:
+        clients.append(kwargs.get("player_client"))
+        reporter.source("source1", downloaded_bytes=1024, _force=True)
+        if len(clients) == 1:
             raise RuntimeError("connection reset by peer")
-        path = tmp_path / "result.mkv"
-        path.write_bytes(b"result")
-        return _result(path)
+        return _result(tmp_path / "result.mkv")
 
-    monkeypatch.setattr(worker, "ensure_proxy_strategy", fake_ensure)
-    monkeypatch.setattr(worker, "download_source", fake_download)
-    result, strategy = await worker._download_with_proxy_strategy(
+    monkeypatch.setattr(worker, "download_source", download)
+    await worker._download_source(
         _job(),
         "source1",
-        "https://example.com/video",
-        "example.com",
+        "https://www.youtube.com/watch?v=abc",
         tmp_path,
         settings,
         store,
-        strategy_store,
         reporter,
         threading.Event(),
     )
-    assert result.path.name == "result.mkv"
-    assert attempts == 3
-    assert ensure_calls == 1
-    assert proxy_urls == [old["proxy_url"], old["proxy_url"], new["proxy_url"]]
-    assert strategy["strategy"] == "new"
+    assert clients == [None, "tv_embedded"]
     reporter.close()
     await redis.aclose()
 
 
-async def test_proxy_strategy_keeps_strategy_on_non_transport_error(
+async def test_download_source_stops_after_two_partial_failures(
     tmp_path: Path,
     settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    settings.ytdlp_youtube_player_clients = "default,tv_embedded,web_embedded"
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = Store(redis, settings)
-    strategy_store = ProxyStrategyStore(redis, settings)
     reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
-    record = {
-        "host": "example.com",
-        "strategy": "default",
-        "proxy_url": str(settings.proxy_url),
-        "player_client": None,
-    }
-    await strategy_store.set("example.com", record)
+    clients: list[str | None] = []
 
-    def fake_download(*args: Any, **kwargs: Any) -> DownloadResult:
-        raise RuntimeError("disk full")
+    def download(*args: Any, **kwargs: Any) -> DownloadResult:
+        clients.append(kwargs.get("player_client"))
+        reporter.source("source1", downloaded_bytes=2048, _force=True)
+        raise RuntimeError("connection reset by peer")
 
-    monkeypatch.setattr(worker, "download_source", fake_download)
-    with pytest.raises(RuntimeError, match="disk full"):
-        await worker._download_with_proxy_strategy(
+    monkeypatch.setattr(worker, "download_source", download)
+    with pytest.raises(DownloadFailedError, match="connection reset"):
+        await worker._download_source(
             _job(),
             "source1",
-            "https://example.com/video",
-            "example.com",
+            "https://www.youtube.com/watch?v=abc",
             tmp_path,
             settings,
             store,
-            strategy_store,
             reporter,
             threading.Event(),
         )
-    assert await strategy_store.get("example.com") is not None
+    assert clients == [None, "tv_embedded"]
     reporter.close()
     await redis.aclose()
 
@@ -468,7 +334,6 @@ async def test_store_source_success(
     settings.min_free_disk = 0
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = Store(redis, settings)
-    state = DomainState(redis, settings)
     db = MetadataDatabase(settings.metadata_db_path)
     reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
 
@@ -476,12 +341,11 @@ async def test_store_source_success(
         job: dict[str, Any],
         source_key: str,
         canonical_url: str,
-        host: str,
         temp_dir: Path,
         *args: Any,
         **kwargs: Any,
     ) -> worker.AttemptResult:
-        del job, source_key, canonical_url, host, args, kwargs
+        del job, source_key, canonical_url, args, kwargs
         path = temp_dir / "download.mkv"
         path.write_bytes(b"source")
         return worker.AttemptResult(_result(path), via_proxy=True)
@@ -506,17 +370,15 @@ async def test_store_source_success(
             format_name="matroska",
         )
 
-    monkeypatch.setattr(worker, "_download_with_fallback", fake_fallback)
+    monkeypatch.setattr(worker, "_download_source", fake_fallback)
     monkeypatch.setattr(worker, "probe_media", fake_probe)
     job = _job()
     record = await worker._store_source(
         job,
         "source1",
         "https://example.com/video",
-        "example.com",
         settings,
         store,
-        state,
         reporter,
         db,
         "source:source1",
@@ -545,7 +407,6 @@ async def test_store_source_disk_full(
     settings.min_free_disk = 10**18
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = Store(redis, settings)
-    state = DomainState(redis, settings)
     db = MetadataDatabase(settings.metadata_db_path)
     reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
     with pytest.raises(DiskFullError):
@@ -553,10 +414,8 @@ async def test_store_source_disk_full(
             _job(),
             "source1",
             "https://example.com/video",
-            "example.com",
             settings,
             store,
-            state,
             reporter,
             db,
             "source:source1",
@@ -578,7 +437,6 @@ async def test_ensure_source_ready(
 ) -> None:
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = Store(redis, settings)
-    state = DomainState(redis, settings)
     db = MetadataDatabase(settings.metadata_db_path)
     reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
     source_path = settings.cache_dir / "source1" / "source.mkv"
@@ -593,7 +451,6 @@ async def test_ensure_source_ready(
         "https://example.com/video",
         settings,
         store,
-        state,
         reporter,
         db,
     )
@@ -659,7 +516,6 @@ async def test_process_request_success_and_failure(
 ) -> None:
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = Store(redis, settings)
-    state = DomainState(redis, settings)
     db = MetadataDatabase(settings.metadata_db_path)
     source_path = settings.cache_dir / "source1" / "source.mkv"
     source_path.parent.mkdir(parents=True)
@@ -670,7 +526,6 @@ async def test_process_request_success_and_failure(
     ctx = {
         "settings": settings,
         "store": store,
-        "domain_state": state,
         "metadata_db": db,
         "transcode_sem": asyncio.Semaphore(1),
     }
@@ -751,7 +606,6 @@ async def test_store_source_remux_and_audio(
     settings.min_free_disk = 0
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = Store(redis, settings)
-    state = DomainState(redis, settings)
     db = MetadataDatabase(settings.metadata_db_path)
     reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
 
@@ -765,12 +619,11 @@ async def test_store_source_remux_and_audio(
         job: dict[str, Any],
         source_key: str,
         canonical_url: str,
-        host: str,
         temp_dir: Path,
         *args: Any,
         **kwargs: Any,
     ) -> worker.AttemptResult:
-        del job, source_key, canonical_url, host, args, kwargs
+        del job, source_key, canonical_url, args, kwargs
         path = temp_dir / "download.mp4"
         path.write_bytes(b"video")
         return worker.AttemptResult(_result(path), via_proxy=False)
@@ -794,17 +647,15 @@ async def test_store_source_remux_and_audio(
             format_name="matroska",
         )
 
-    monkeypatch.setattr(worker, "_download_with_fallback", fake_fallback_mp4)
+    monkeypatch.setattr(worker, "_download_source", fake_fallback_mp4)
     monkeypatch.setattr(worker, "remux_to_mkv", fake_remux)
     monkeypatch.setattr(worker, "probe_media", fake_probe)
     record = await worker._store_source(
         _job(),
         "source-video",
         "https://example.com/video",
-        "example.com",
         settings,
         store,
-        state,
         reporter,
         db,
         "source:source-video",
@@ -818,25 +669,22 @@ async def test_store_source_remux_and_audio(
         job: dict[str, Any],
         source_key: str,
         canonical_url: str,
-        host: str,
         temp_dir: Path,
         *args: Any,
         **kwargs: Any,
     ) -> worker.AttemptResult:
-        del job, source_key, canonical_url, host, args, kwargs
+        del job, source_key, canonical_url, args, kwargs
         path = temp_dir / "download.m4a"
         path.write_bytes(b"audio")
         return worker.AttemptResult(_audio_result(path), via_proxy=False)
 
-    monkeypatch.setattr(worker, "_download_with_fallback", fake_fallback_audio)
+    monkeypatch.setattr(worker, "_download_source", fake_fallback_audio)
     audio_record = await worker._store_source(
         _job(request_key="job-audio", source_key="source-audio"),
         "source-audio",
         "https://example.com/audio",
-        "example.com",
         settings,
         store,
-        state,
         reporter,
         db,
         "source:source-audio",
@@ -874,7 +722,6 @@ async def test_startup_shutdown_and_early_returns(
     ctx = {
         "settings": settings,
         "store": store,
-        "domain_state": DomainState(redis, settings),
         "metadata_db": db,
         "transcode_sem": asyncio.Semaphore(1),
     }
@@ -894,7 +741,6 @@ async def test_ensure_source_waiting_for_other_job(
 ) -> None:
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = Store(redis, settings)
-    state = DomainState(redis, settings)
     db = MetadataDatabase(settings.metadata_db_path)
     reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
     source_path = settings.cache_dir / "source1" / "source.mkv"
@@ -926,7 +772,6 @@ async def test_ensure_source_waiting_for_other_job(
         "https://example.com/video",
         settings,
         store,
-        state,
         reporter,
         db,
     )
@@ -948,7 +793,6 @@ async def test_process_request_unexpected_error(
     ctx = {
         "settings": settings,
         "store": store,
-        "domain_state": DomainState(redis, settings),
         "metadata_db": db,
         "transcode_sem": asyncio.Semaphore(1),
     }
@@ -1026,7 +870,6 @@ async def test_ensure_source_acquire_heartbeat_path(
 ) -> None:
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = Store(redis, settings)
-    state = DomainState(redis, settings)
     db = MetadataDatabase(settings.metadata_db_path)
     reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
     source_path = settings.cache_dir / "source1" / "source.mkv"
@@ -1051,7 +894,6 @@ async def test_ensure_source_acquire_heartbeat_path(
         "https://example.com/video",
         settings,
         store,
-        state,
         reporter,
         db,
     )
@@ -1069,7 +911,6 @@ async def test_store_source_lost_lease_does_not_publish(
     settings.min_free_disk = 0
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     store = Store(redis, settings)
-    state = DomainState(redis, settings)
     db = MetadataDatabase(settings.metadata_db_path)
     reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
 
@@ -1077,12 +918,11 @@ async def test_store_source_lost_lease_does_not_publish(
         job: dict[str, Any],
         source_key: str,
         canonical_url: str,
-        host: str,
         temp_dir: Path,
         *args: Any,
         **kwargs: Any,
     ) -> worker.AttemptResult:
-        del job, source_key, canonical_url, host, args, kwargs
+        del job, source_key, canonical_url, args, kwargs
         path = temp_dir / "download.mkv"
         path.write_bytes(b"source")
         return worker.AttemptResult(_result(path), via_proxy=False)
@@ -1105,7 +945,7 @@ async def test_store_source_lost_lease_does_not_publish(
         del name, token
         return False
 
-    monkeypatch.setattr(worker, "_download_with_fallback", fake_fallback)
+    monkeypatch.setattr(worker, "_download_source", fake_fallback)
     monkeypatch.setattr(worker, "probe_media", fake_probe)
     monkeypatch.setattr(store, "owns_lock", lost_lock)
     with pytest.raises(LeaseLostError):
@@ -1113,10 +953,8 @@ async def test_store_source_lost_lease_does_not_publish(
             _job(),
             "source1",
             "https://example.com/video",
-            "example.com",
             settings,
             store,
-            state,
             reporter,
             db,
             "source:source1",
@@ -1141,7 +979,6 @@ async def test_process_request_ignores_stale_arq_token(
     ctx = {
         "settings": settings,
         "store": store,
-        "domain_state": DomainState(redis, settings),
         "metadata_db": db,
         "transcode_sem": asyncio.Semaphore(1),
     }

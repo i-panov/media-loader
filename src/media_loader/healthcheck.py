@@ -33,12 +33,13 @@ def main() -> None:
     except Exception as exc:
         failures.append(f"sqlite: {exc}")
 
-    host, port = proxy_host_port(settings.proxy_url)
-    try:
-        with socket.create_connection((host, port), timeout=3):
-            pass
-    except Exception as exc:
-        failures.append(f"byedpi: {exc}")
+    if settings.proxy_url:
+        host, port = proxy_host_port(settings.proxy_url)
+        try:
+            with socket.create_connection((host, port), timeout=3):
+                pass
+        except Exception as exc:
+            failures.append(f"proxy: {exc}")
 
     if failures:
         print("; ".join(failures), file=sys.stderr)

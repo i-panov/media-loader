@@ -12,10 +12,8 @@ import media_loader.api as api
 import media_loader.worker as worker
 from media_loader.collections import CollectionStore, collection_key
 from media_loader.config import Settings
-from media_loader.domain_state import DomainState
 from media_loader.errors import UnsupportedMediaError
 from media_loader.metadata_db import MetadataDatabase
-from media_loader.proxy_strategies import ProxyStrategyStore
 from media_loader.schemas import ResolvedRequest
 from media_loader.series import CollectionSpec, EpisodeRef
 from media_loader.store import Store
@@ -77,11 +75,9 @@ def _worker_ctx(
     return {
         "settings": settings,
         "store": Store(redis, settings),
-        "domain_state": DomainState(redis, settings),
         "collections": collections,
         "metadata_db": MetadataDatabase(settings.metadata_db_path),
         "transcode_sem": asyncio.Semaphore(1),
-        "proxy_strategies": ProxyStrategyStore(redis, settings),
     }
 
 
@@ -131,13 +127,11 @@ async def test_process_collection_marks_episodes_ready(
     async def fake_process(
         settings: Settings,
         store: Store,
-        domain_state: DomainState,
         metadata_db: MetadataDatabase,
         transcode_sem: asyncio.Semaphore,
-        proxy_strategies: ProxyStrategyStore,
         job: dict[str, Any],
     ) -> None:
-        del domain_state, metadata_db, transcode_sem, proxy_strategies
+        del metadata_db, transcode_sem
         seen.append(int(job["episode"]))
         await _fake_ready(settings, store, job)
 
@@ -169,13 +163,11 @@ async def test_process_collection_keeps_partial_success(
     async def fake_process(
         settings: Settings,
         store: Store,
-        domain_state: DomainState,
         metadata_db: MetadataDatabase,
         transcode_sem: asyncio.Semaphore,
-        proxy_strategies: ProxyStrategyStore,
         job: dict[str, Any],
     ) -> None:
-        del domain_state, metadata_db, transcode_sem, proxy_strategies
+        del metadata_db, transcode_sem
         if job["episode"] == 2:
             job.update(status="failed", stage="failed", error="boom")
             await store.save_job(job, ttl=settings.collection_ttl)
@@ -208,13 +200,11 @@ async def test_process_collection_fails_when_all_episodes_fail(
     async def fake_process(
         settings: Settings,
         store: Store,
-        domain_state: DomainState,
         metadata_db: MetadataDatabase,
         transcode_sem: asyncio.Semaphore,
-        proxy_strategies: ProxyStrategyStore,
         job: dict[str, Any],
     ) -> None:
-        del domain_state, metadata_db, transcode_sem, proxy_strategies
+        del metadata_db, transcode_sem
         job.update(status="failed", stage="failed", error="boom")
         await store.save_job(job, ttl=settings.collection_ttl)
 

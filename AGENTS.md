@@ -23,9 +23,9 @@ MP4/MKV, аудио и пониженное качество через `ffmpeg`
 
 - Python 3.13, пакет в `src/media_loader` (src-layout), сборка `uv_build`.
 - API: FastAPI + uvicorn. Очередь: arq + Redis. Метаданные: SQLite. Медиа: ffmpeg/ffprobe.
-- Обход DPI: byedpi (SOCKS5 sidecar) + пул стратегий.
+- Прокси: необязательный `PROXY_URL` (HTTP/SOCKS5); сам прокси разворачивается отдельно.
 - UI: статические HTML/CSS/JS без npm и сборки.
-- Деплой: один хост, Docker Compose (сервисы `api`, `worker`, `redis`, `byedpi`).
+- Деплой: один хост, Docker Compose (сервисы `api`, `worker`, `redis`).
 
 ## Быстрый старт
 
@@ -75,7 +75,7 @@ uv run pytest tests/test_api.py -k cache_hit -q
                                │ cache hit ──► файл
                                ▼                  ▼
                           SQLite            Worker (arq)
-                          metadata            ├── yt-dlp ──► direct / byedpi ──► интернет
+                          metadata            ├── yt-dlp ──► direct / PROXY_URL ──► интернет
                                               └── ffmpeg ──► remux/transcode
 ```
 
@@ -83,8 +83,7 @@ uv run pytest tests/test_api.py -k cache_hit -q
 |---|---|
 | `api` | Авторизация, кэш-хиты, постановка job'ов, выдача файлов, `/health`, статика UI |
 | `worker` | arq: скачивание source, ffmpeg, прогресс, коллекции сезонов, очистка кэша, recovery |
-| `redis` | Очередь, статусы, source-кэш, коллекции, токены, состояния доменов, стратегии прокси, локи; AOF |
-| `byedpi` | Пул `ciadpi` на портах `1080..1080+N`, SOCKS5, наружу не публикуется |
+| `redis` | Очередь, статусы, source-кэш, коллекции, токены, локи; AOF |
 | SQLite | `/data/metadata.sqlite3`, JSON-метаданные без TTL |
 
 Поток `POST /videos`:
@@ -128,8 +127,6 @@ Redis (все ключи с префиксом `ml:`):
 | `ml:download:` / `ml:download-job:` | download-токен ↔ job |
 | `ml:lock:` | локи (source, probe) |
 | `ml:auth:names`, `ml:auth:token:` | имена и SHA-256-хэши токенов |
-| `ml:domain:` | запомненный режим домена `direct`/`proxy` |
-| `ml:proxy:strategy:`, `ml:proxy:probe:` | выбранная стратегия byedpi и лок перебора |
 
 ## Инварианты, которые нельзя ломать
 
@@ -182,12 +179,10 @@ Redis (все ключи с префиксом `ml:`):
 | Файл | Что внутри |
 |---|---|
 | [api.py](src/media_loader/api.py) | `create_app()`, auth-middleware, `/videos`, `/health`, `/ui*`, `/downloads/*`, метаданные в заголовках |
-| [worker.py](src/media_loader/worker.py) | `WorkerSettings`, `process_request`, `ensure_source`, direct/proxy fallback, `_derive`, cleanup-cron, startup-recovery |
-| [ytdlp.py](src/media_loader/ytdlp.py) | опции yt-dlp, probe/download, извлечение метаданных, классификация retryable-ошибок, format selector |
+| [worker.py](src/media_loader/worker.py) | `WorkerSettings`, `process_request`, `ensure_source`, загрузка source через `PROXY_URL`, `_derive`, cleanup-cron, startup-recovery |
+| [ytdlp.py](src/media_loader/ytdlp.py) | опции yt-dlp, probe/download, извлечение метаданных, классификация retryable-ошибок, format selector, перебор player client'ов |
 | [transcode.py](src/media_loader/transcode.py) | `probe_media`, `build_output_plan`, команды ffmpeg, `run_ffmpeg` |
-| [netcheck.py](src/media_loader/netcheck.py) | TLS-probe, выбор direct/proxy, metadata-only fallback |
-| [proxy_strategies.py](src/media_loader/proxy_strategies.py) | парсинг файла стратегий, перебор, Redis-хранилище и лок |
-| [domain_state.py](src/media_loader/domain_state.py) | состояние `direct`/`proxy` на host |
+| [netcheck.py](src/media_loader/netcheck.py) | metadata-only probe через `PROXY_URL` с перебором player client'ов |
 | [store.py](src/media_loader/store.py) | весь Redis-доступ: source/job, TTL/LRU, локи, download-токены, recovery |
 | [metadata_db.py](src/media_loader/metadata_db.py) | SQLite JSON-хранилище (WAL, один коннект + lock) |
 | [canonical.py](src/media_loader/canonical.py) | канонизация URL (YouTube-варианты, tracking-параметры), ключи |
@@ -196,7 +191,7 @@ Redis (все ключи с префиксом `ml:`):
 | [quality.py](src/media_loader/quality.py) | quality ladder, clamp по source, масштабирование |
 | [progress.py](src/media_loader/progress.py) | throttled-репортер и hook для yt-dlp |
 | [auth.py](src/media_loader/auth.py) | токены (SHA-256) и CLI `media-loader-auth` |
-| [admin.py](src/media_loader/admin.py) | CLI `media-loader-admin`: `cache-stats`, `proxy-reset`, `proxy-strategies` |
+| [admin.py](src/media_loader/admin.py) | CLI `media-loader-admin`: `cache-stats` |
 | [healthcheck.py](src/media_loader/healthcheck.py) | CLI для Docker healthcheck |
 | [schemas.py](src/media_loader/schemas.py) | `VideoRequest`, допустимые форматы, `resolve_request` |
 | [config.py](src/media_loader/config.py) | pydantic-settings, парсинг длительностей/размеров, пути |
@@ -223,9 +218,8 @@ Redis (все ключи с префиксом `ml:`):
   ручная миграция), тест. Автоматических миграций нет.
 - **UI:** правится только `static/`; после правок — `deno fmt`, `deno lint`, `deno check`.
   Токен хранится в `localStorage`, polling — повторный `POST` с `respond_json=true`.
-- **byedpi:** строки в [config/byedpi-strategies.conf](config/byedpi-strategies.conf) задают
-  стратегии и **порядок портов** (`BYEDPI_BASE_PORT + индекс`); порт в `PROXY_URL` должен совпадать
-  с базовым. Сброс состояния — `media-loader-admin proxy-reset <host>`.
+- **Прокси:** единственная точка — `PROXY_URL`; не добавляйте сюда перебор стратегий, DPI-логику
+  и per-host состояния. Подбор параметров — задача внешнего инструмента.
 
 ## Тесты: правила и паттерны
 
@@ -271,11 +265,11 @@ docker compose exec -T api media-loader-auth create --name dev --quiet
   buildx-builder с нативными узлами amd64 + arm64: QEMU падает на `uv sync`. Не добавляйте в образ
   зависимости, доступные только под одну архитектуру (ffmpeg ставится из apt, Deno — из wheel);
   `docker compose build` собирает только текущую архитектуру.
-- `api` ждёт healthy `redis` и запущенный `byedpi`; `worker` — один экземпляр, `stop_grace_period: 1m`.
+- `api` ждёт healthy `redis`; `worker` — один экземпляр, `stop_grace_period: 1m`.
 - `HOST_DATA_DIR` монтируется в `/data`, `./config` — read-only в `/config`. Контейнер работает от
   UID/GID 1000, каталог данных должен быть доступен этому пользователю.
-- `/health` проверяет Redis, SQLite и TCP-доступность byedpi; CLI `media-loader-healthcheck` —
-  то же для Docker healthcheck.
+- `/health` проверяет Redis, SQLite и, если задан `PROXY_URL`, TCP-доступность прокси; CLI
+  `media-loader-healthcheck` — то же для Docker healthcheck.
 - Бэкап SQLite — через backup API/`VACUUM INTO`, не `cp` при работающем WAL. Redis volume содержит
   токены (при потере токены нужно создавать заново).
 - Не коммитьте `.env`, `config/cookies.txt`, `data/`, `dist/`, `.coverage` — они в `.gitignore`.
@@ -283,8 +277,8 @@ docker compose exec -T api media-loader-auth create --name dev --quiet
 
 ## Подводные камни
 
-- `metadata_only=true` выполняется **в API синхронно** и может ходить в сеть (yt-dlp probe с
-  fallback direct/proxy). Не превращайте его в job и не блокируйте event loop.
+- `metadata_only=true` выполняется **в API синхронно** и может ходить в сеть (yt-dlp probe через
+  `PROXY_URL` или напрямую). Не превращайте его в job и не блокируйте event loop.
 - `scope` по умолчанию — `episode`; не меняйте это без миграции клиентов. UI использует `auto`.
   Для коллекции `200` всегда JSON-манифест, а не файл. `episodes` допустим только для `season`
   и входит в `collection_key`; для `series` он даёт `422`. Не теряйте его при polling.
@@ -296,10 +290,10 @@ docker compose exec -T api media-loader-auth create --name dev --quiet
   марафон не разрезается, а fallback по видео сообщества может быть медленным (тысячи роликов).
 - Коллекции обрабатываются последовательно и переиспользуют source-кэш; не запускайте их параллельно
   в обход `max_concurrent_jobs` и не снимайте лимит `MAX_COLLECTION_EPISODES` без причины.
-- Первый запрос к заблокированному домену медленный: TLS-probe + перебор стратегий byedpi.
-  Это ожидаемо; не «исправляйте» таймаутами, ломающими fallback.
+- Первый запрос к заблокированному домену зависит от внешнего прокси; media_loader не перебирает
+  параметры обхода и не хранит состояние доменов.
 - Селектор форматов yt-dlp намеренно предпочитает прямые HTTP/DASH, а не HLS — HLS-фрагменты
-  чаще рвутся при обходе DPI. Меняя селектор, проверяйте YouTube через byedpi.
+  чаще рвутся при нестабильном соединении. Меняя селектор, проверяйте YouTube.
 - YouTube проходит через несколько player client'ов (`YTDLP_YOUTUBE_PLAYER_CLIENTS`); порядок значим.
 - `QUALITY_LEVELS` — список допустимых меток; качество выше source не апскейлится, а зажимается
   (`quality_clamped=true`).

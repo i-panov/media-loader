@@ -25,8 +25,22 @@ def test_progress_reporter_writes_and_throttles(settings: Settings) -> None:
     assert redis.hget(source_progress_key("source1"), "percent") == "30"
     reporter.job("job1", stage="transcoding", percent=50)
     assert redis.hget(job_progress_key("job1"), "percent") == "50"
+    assert reporter.source_downloaded_bytes("source1") == 0
+    reporter.source("source1", downloaded_bytes=4096, _force=True)
+    assert reporter.source_downloaded_bytes("source1") == 4096
     reporter.clear_source("source1")
     assert not redis.exists(source_progress_key("source1"))
+    assert reporter.source_downloaded_bytes("source1") == 0
+    reporter.close()
+
+
+def test_source_downloaded_bytes_with_bytes_client(settings: Settings) -> None:
+    redis: Any = fakeredis.FakeRedis()
+    reporter = ProgressReporter(settings, client=redis)
+    redis.hset(source_progress_key("source1"), "downloaded_bytes", "128")
+    assert reporter.source_downloaded_bytes("source1") == 128
+    redis.hset(source_progress_key("source1"), "downloaded_bytes", "broken")
+    assert reporter.source_downloaded_bytes("source1") == 0
     reporter.close()
 
 

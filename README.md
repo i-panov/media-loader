@@ -1,6 +1,6 @@
 # media-loader
 
-Кэширующий HTTP-сервис для скачивания медиа через `yt-dlp`, `ffmpeg`, Redis и byedpi.
+Кэширующий HTTP-сервис для скачивания медиа через `yt-dlp`, `ffmpeg` и Redis.
 
 Сервис принимает URL, один раз скачивает **полный source максимального качества** и хранит его в кэше. MP4, MKV, аудио и пониженное качество вычисляются из этого source по запросу. Перекодированные варианты в кэш не сохраняются.
 
@@ -18,7 +18,7 @@
 - Постоянное хранение метаданных в SQLite (JSON-колонка).
 - Метаданные всегда возвращаются вместе с файлом в HTTP-заголовках.
 - Bearer-токены, управляемые через CLI.
-- byedpi sidecar для обхода DPI; проверенная конфигурация для YouTube.
+- Необязательный HTTP/SOCKS5-прокси через `PROXY_URL`; сам прокси поднимается отдельно.
 - Redis AOF, отдельный worker, прогресс загрузки и перекодирования.
 - Строгая статическая проверка и branch coverage с порогом 80%.
 
@@ -30,11 +30,11 @@
   ▼
 API (FastAPI) ──────────────► Redis
   │                            │  очередь arq, статусы, токены,
-  │  cache hit → файл           │  source-индекс, proxy-состояния
+  │  cache hit → файл           │  source-индекс
   │                            ▼
   │                         Worker (arq)
   │                            │
-  │                            ├── yt-dlp ──► direct / byedpi ──► интернет
+  │                            ├── yt-dlp ──► direct / PROXY_URL ──► интернет
   │                            └── ffmpeg ──► remux / transcode
   │
   └── SQLite: media_metadata (JSON)
@@ -44,8 +44,7 @@ API (FastAPI) ──────────────► Redis
 |---|---|
 | `api` | FastAPI, авторизация, кэш-хиты, постановка задач, коллекции, выдача файлов, статический UI |
 | `worker` | arq, загрузка source, ffmpeg, прогресс, коллекции сезонов, очистка кэша |
-| `redis` | очередь, статусы, source-кэш, коллекции, токены, состояния доменов; AOF |
-| `byedpi` | SOCKS5 sidecar для обхода DPI, без публикации порта |
+| `redis` | очередь, статусы, source-кэш, коллекции, токены; AOF |
 | SQLite | постоянные метаданные в `/data/metadata.sqlite3` |
 
 ## Быстрый старт
@@ -325,7 +324,7 @@ curl -sS -X POST http://127.0.0.1:8000/videos \
 - контент не скачивается;
 - job не создаётся;
 - если source в кэше — ответ мгновенный;
-- иначе выполняется лёгкий yt-dlp probe с тем же direct/byedpi fallback.
+- иначе выполняется лёгкий yt-dlp probe через настроенный прокси (или напрямую).
 
 Возвращаются поля, которые отдаёт сервис/yt-dlp:
 
@@ -382,7 +381,13 @@ media_metadata
 
 Перед сетевым probe API сначала читает SQLite. Метаданные не имеют TTL; при загрузке контента строка обновляется. Это значит, что просмотры/лайки могут быть неактуальны, если контент давно не скачивался.
 
-`GET /health` — без авторизации, проверяет Redis, SQLite и TCP-доступность byedpi.
+`GET /health` — без авторизации, проверяет Redis, SQLite и, если задан `PROXY_URL`, TCP-доступность прокси. Ответ:
+
+```json
+{"status": "ok", "checks": {"redis": "ok", "sqlite": "ok", "proxy": "ok"}}
+```
+
+Если `PROXY_URL` пуст, ключ `proxy` в ответе отсутствует.
 
 ### UI и download-ссылки
 
@@ -404,7 +409,7 @@ media_metadata
 | `mp4` | H.264/AAC; remux, если source совместим, иначе transcode |
 | `mkv` | Без понижения — stream copy; при понижении — transcode видео в H.264 |
 
-При загрузке source yt-dlp отдаёт приоритет прямым HTTP(S)/DASH-форматам и не выбирает HLS/Premium, если есть прямой вариант. HLS остаётся fallback для сайтов без DASH. Это важно для byedpi: длинные HLS-фрагменты чаще рвутся при обходе DPI.
+При загрузке source yt-dlp отдаёт приоритет прямым HTTP(S)/DASH-форматам и не выбирает HLS/Premium, если есть прямой вариант. HLS остаётся fallback для сайтов без DASH.
 
 ### Аудио (`audio_only=true`)
 
@@ -429,10 +434,7 @@ media_metadata
 2. API проверяет source-кэш и SQLite/Redis.
 3. Для `scope=season|series` API разрешает список серий и создаёт коллекцию; иначе — один job.
 4. Job (или каждая серия коллекции) ставится в arq.
-5. Worker получает source:
-   - direct TLS probe;
-   - при неудаче — byedpi и пометка домена `proxy`;
-   - direct fast-fail без долгих retry yt-dlp.
+5. Worker получает source: yt-dlp идёт напрямую или через `PROXY_URL`, если он задан. Для YouTube перебираются `YTDLP_YOUTUBE_PLAYER_CLIENTS`, начиная со штатного `default`. Если обрыв случился уже после начала передачи, допускается не больше одного полного перезапуска с другим client'ом; до передачи перебираются все.
 6. yt-dlp скачивает полный source максимального качества. `yt-dlp[default,deno]` устанавливает EJS и Deno прямо в venv (`/app/.venv/bin/deno`); JS-challenges YouTube решаются без отдельного runtime-образа.
 7. Видео сохраняется как MKV (stream copy), аудио — в нативном контейнере.
 8. Из source выполняется remux/transcode в запрошенный формат и качество.
@@ -453,56 +455,36 @@ media_metadata
 - Перед загрузкой проверяется свободное место; при нехватке — `507`.
 - Очистка запускается cron’ом worker’а и после успешных загрузок. `CACHE_CLEANUP_INTERVAL` определяет шаг cron’а: до часа — минутная сетка, от часа — часовая; интервалы округляются.
 
-## byedpi и YouTube
+## Прокси
 
-byedpi собирается из исходников `hufrea/byedpi` в отдельный sidecar. Версия задаётся `BYEDPI_VERSION` (по умолчанию `0.17.3`). Если файл стратегий существует, запускается пул процессов на портах `byedpi:1080..1080+N`; иначе используется один процесс с `BYEDPI_ARGS`. Наружу порты не публикуются.
-
-Аргументы задаются в `.env`:
+`media_loader` не содержит логики обхода DPI: он просто использует прокси, если задан `PROXY_URL`. Всё остальное — задача внешнего сервиса (например, `spoofdpi` или `ciadpi`).
 
 ```dotenv
-BYEDPI_ARGS=--tlsrec 1+s
+# пусто — напрямую
+PROXY_URL=
+
+# HTTP-прокси
+PROXY_URL=http://host.docker.internal:8090
+
+# SOCKS5; socks5h — DNS резолвит сторона прокси
+PROXY_URL=socks5h://host.docker.internal:1080
 ```
 
-Эта конфигурация проверена на полной загрузке YouTube: source MKV 1080p (AV1/Opus) успешно получен. Деривация в MP3/MP4 зависит от запроса и проверяется отдельно.
-
-### Как выбирается direct/proxy
-
-1. Для неизвестного домена выполняется быстрый TLS probe (`DIRECT_PROBE_TIMEOUT=5`). Это осознанный trade-off: сайт с невалидным сертификатом или MITM-прокси провайдера может быть помечен `proxy`, даже если HTTP direct формально работает.
-2. Если probe не проходит, домен сразу помечается `proxy`, и запрос идёт через byedpi.
-3. Если direct-запрос падает с транспортной ошибкой, домен помечается `proxy` на `PROXY_STATE_TTL=24h`, запрос повторяется через byedpi.
-4. Direct-попытка использует fast-fail без длинных внутренних retry yt-dlp.
-
-Первый запрос к заблокированному домену может быть медленнее: TLS probe + соединение через byedpi.
-
-### Если YouTube перестал открываться
-
-Стратегии зависят от провайдера, региона и времени. Порядок действий:
+`host.docker.internal` указывает на хост из контейнера и настроен в `compose.yaml` через `extra_hosts: host-gateway`. Прокси на хосте должен слушать не только `127.0.0.1`, иначе контейнер его не увидит:
 
 ```bash
-# 1. Проверить текущую стратегию и доступные форматы
-docker compose exec worker yt-dlp --proxy socks5://byedpi:1080 --simulate \
-  -F 'https://www.youtube.com/watch?v=jNQXAC9IVRw'
-
-# 1a. Если direct DASH не качается, проверить другой player client
-docker compose exec worker yt-dlp --proxy socks5://byedpi:1080 --simulate \
-  --extractor-args 'youtube:player_client=tv_embedded' -F \
-  'https://www.youtube.com/watch?v=jNQXAC9IVRw'
-
-# 2. Изменить config/byedpi-strategies.conf (или BYEDPI_ARGS fallback)
-#    и пересоздать sidecar
-docker compose up -d --force-recreate byedpi
-
-# 3. Сбросить запомненное состояние домена и выбранную стратегию
-docker compose exec api media-loader-admin proxy-reset youtube.com
+spoofdpi --no-tui --listen-addr 0.0.0.0:8090
+ciadpi -i 0.0.0.0 -p 1080 --tlsrec 1+s
 ```
 
-Варианты стратегий:
+Порт лучше закрыть фаерволом для всех, кроме docker-подсетей:
 
-- `--tlsrec 1+s`;
-- `--fake -1 --ttl 8 --auto=ssl_err --fake -1 --ttl 5 --udp-fake 1`;
-- `--fake -1 --ttl 8 --udp-fake 1`;
-- автоподбор через `xmaxzzz/byedpi-finder` или аналог;
-- встроенный per-host автоподбор (`config/byedpi-strategies.conf`).
+```bash
+ufw allow from 172.16.0.0/12 to any port 8090 proto tcp
+```
+
+Если `PROXY_URL` пуст, `/health` не проверяет прокси и всё скачивается напрямую.
+
 
 ## Настройки
 
@@ -557,60 +539,18 @@ docker compose exec api media-loader-admin proxy-reset youtube.com
 | `SERIES_TIMEOUT` | `15s` | таймаут разрешения плейлиста/сериала |
 | `SERIES_CACHE_TTL` | `1h` | кэш списка сезонов/серий |
 
-### byedpi
+### Прокси
 
 | Переменная | По умолчанию | Описание |
 |---|---|---|
-| `BYEDPI_VERSION` | `0.17.3` | тег `hufrea/byedpi` для сборки |
-| `BYEDPI_COMMIT` | пусто | опциональный точный SHA; пусто = доверять тегу |
-| `BYEDPI_ARGS` | `--tlsrec 1+s` | аргументы ciadpi |
-| `PROXY_URL` | `socks5://byedpi:1080` | SOCKS5 |
-| `PROXY_STATE_TTL` | `24h` | сколько помнить режим домена |
-| `DIRECT_SOCKET_TIMEOUT` | `15` | socket timeout yt-dlp |
-| `DIRECT_PROBE_TIMEOUT` | `5` | TLS probe домена |
-| `BYEDPI_STRATEGIES_FILE` | `/config/byedpi-strategies.conf` | пул стратегий |
-| `BYEDPI_BASE_PORT` | `1080` | первый порт пула; должен совпадать с портом `PROXY_URL` (иначе будет warning) |
-| `PROXY_STRATEGY_TTL` | `24h` | TTL выбранной стратегии per-host |
-| `PROXY_PROBE_TIMEOUT` | `10` | timeout одной Range-проверки |
-| `PROXY_PROBE_TOTAL_TIMEOUT` | `90` | общий бюджет перебора |
-| `PROXY_PROBE_LOCK_TTL` | `120` | lock перебора в Redis |
-| `PROXY_PROBE_LOCK_WAIT` | `30` | ожидание чужого перебора |
-| `PROXY_PROBE_SAMPLE_BYTES` | `256KiB` | сколько байт проверять |
+| `PROXY_URL` | пусто | HTTP/SOCKS5-прокси для yt-dlp; пусто — напрямую |
+| `YTDLP_SOCKET_TIMEOUT` | `15` | socket timeout yt-dlp |
+| `YTDLP_YOUTUBE_PLAYER_CLIENTS` | `default,tv_embedded,...` | порядок перебора player client для YouTube |
 
-### Автоподбор byedpi
-
-`config/byedpi-strategies.conf` содержит по одной стратегии на строку:
-
-```text
-tlsrec1 --tlsrec 1+s
-disorder1 --disorder 1
-fake-md5 --fake -1 --md5sig
-```
-
-`byedpi` запускает отдельный `ciadpi` на портах `1080..1080+N`. Приложение перебирает стратегии для заблокированного host, проверяет реальные байты через Range-запрос и сохраняет победителя в Redis:
-
-- ключ `ml:proxy:strategy:<host>`;
-- TTL по умолчанию 24 часа;
-- при транспортной ошибке сначала повторяется та же стратегия, и только при повторной ошибке она инвалидируется и запускается перебор;
-- нетранспортные ошибки (например, диск или неподдерживаемый формат) не удаляют валидную стратегию;
-- metadata-only запросы используют сохранённую стратегию; при её ошибке выполняется fallback на базовый `PROXY_URL`, а если стратегии ещё нет — при retryable-ошибке запускается обычный strategy probe;
-- для YouTube дополнительно перебираются `YTDLP_YOUTUBE_PLAYER_CLIENTS`, начиная со штатного `default`;
-- если ни одна стратегия не дала байтов, job завершается ошибкой `proxy_probe_failed`, без бесконечного retry;
-- если один процесс пула завершается, entrypoint останавливает пул и контейнер перезапускается целиком.
-
-Диагностика:
-
-```bash
-docker compose exec api media-loader-admin proxy-strategies
-docker compose exec api media-loader-admin proxy-reset youtube.com
-docker compose logs byedpi
-```
-
-Файл `BYEDPI_ARGS` используется как fallback, если файл стратегий отсутствует или пуст.
 
 ### DNS
 
-Публичные DNS задаются для контейнеров `api`, `worker` и `byedpi` через четыре переменные:
+Публичные DNS задаются для контейнеров `api` и `worker` через четыре переменные:
 
 ```dotenv
 DNS1=1.1.1.1
@@ -619,12 +559,12 @@ DNS3=9.9.9.9
 DNS4=77.88.8.8
 ```
 
-Docker оставляет `127.0.0.11` для резолва имён сервисов (`redis`, `byedpi`), а внешние запросы идут через указанные серверы. Это обычный DNS по UDP/TCP; если провайдер подменяет ответы, нужен отдельный DoH/DoT-резолвер.
+Docker оставляет `127.0.0.11` для резолва имён сервисов (`redis`), а внешние запросы идут через указанные серверы. Это обычный DNS по UDP/TCP; если нужен DoH, его стоит включить на стороне прокси.
 
 Проверка:
 
 ```bash
-docker compose exec worker getent hosts redis byedpi youtube.com
+docker compose exec worker getent hosts redis youtube.com
 docker compose exec worker cat /etc/resolv.conf
 ```
 
@@ -651,9 +591,8 @@ docker compose exec api media-loader-auth create --name phone --quiet
 docker compose exec api media-loader-auth list
 docker compose exec api media-loader-auth revoke --name phone
 
-# кэш, SQLite и proxy-состояния
+# кэш и SQLite
 docker compose exec api media-loader-admin cache-stats
-docker compose exec api media-loader-admin proxy-reset youtube.com
 
 # healthcheck зависимостей
 docker compose exec api media-loader-healthcheck
@@ -705,9 +644,8 @@ Redis хранится в отдельном named volume `media-loader_redis_da
 | `api` | `uvicorn media_loader.api:app --host 0.0.0.0 --port 8000` |
 | `worker` | `arq media_loader.worker.WorkerSettings` |
 | `redis` | `redis-server` с AOF и volume |
-| `byedpi` | пул `ciadpi` с SOCKS5 на `byedpi:1080..1080+N` |
 
-`uvicorn` — ASGI-сервер приложения. Отдельный gunicorn/nginx внутри контейнера не используется. В образе API/worker уже есть Python, uv-venv, yt-dlp, Deno, ffmpeg и ffprobe; Redis и byedpi — отдельные образы Compose.
+`uvicorn` — ASGI-сервер приложения. Отдельный gunicorn/nginx внутри контейнера не используется. В образе API/worker уже есть Python, uv-venv, yt-dlp, Deno, ffmpeg и ffprobe; Redis — отдельный образ Compose. Прокси (если нужен) — внешний сервис, адрес задаётся в `PROXY_URL`.
 
 API по умолчанию опубликован только на `127.0.0.1:8000` и не доступен из интернета напрямую.
 
@@ -759,16 +697,13 @@ GitHub Actions **не используется** для этого registry: о�
 локальной сети. Workflow [.github/workflows/release.yml](.github/workflows/release.yml) остаётся
 опциональным путём для GHCR, если он когда-нибудь понадобится; на `docker.ithub24.ru` он не пушит.
 
-`byedpi` — отдельный образ; он собирается из [docker/byedpi.Dockerfile](docker/byedpi.Dockerfile)
-и при необходимости публикуется в registry тем же способом.
-
 ### Первый деплой
 
 ```bash
 git clone git@github.com:i-panov/media-loader.git
 cd media-loader
 cp .env.example .env
-# отредактировать .env: BYEDPI_ARGS, DNS1..DNS4, SERVER_TIMEZONE, AUTH_ENABLED и т.д.
+# отредактировать .env: PROXY_URL (если нужен прокси), DNS1..DNS4, SERVER_TIMEZONE, AUTH_ENABLED и т.д.
 
 docker compose build
 docker compose up -d
@@ -791,6 +726,13 @@ docker compose build
 docker compose up -d
 docker compose ps
 ```
+
+При обновлении со старой версии (byedpi sidecar):
+
+- сервиса `byedpi` в `compose.yaml` больше нет; `BYEDPI_*` игнорируются и их можно удалить;
+- `PROXY_URL` теперь указывает на **внешний** прокси. Если оставить `socks5://byedpi:1080`, загрузки и `/health` будут падать;
+- `PROXY_URL` больше не включает direct-fallback: при заданном значении весь трафик идёт через прокси;
+- в Docker прокси на хосте доступен как `host.docker.internal`, но должен слушать не только `127.0.0.1`.
 
 Схема SQLite создаётся автоматически. Отдельной системы миграций пока нет: при изменении схемы БД понадобится ручная миграция.
 
@@ -837,7 +779,7 @@ logging:
   "
   docker compose cp api:/data/metadata.backup.sqlite3 ./metadata.backup.sqlite3
   ```
-- Redis volume — токены, job-статусы, proxy-состояния. При потере Redis токены нужно создать заново.
+- Redis volume — токены, job-статусы, source-кэш. При потере Redis токены нужно создать заново.
 - `config/cookies.txt` — если используется.
 - `data/cache` можно не бэкапить: source пересоздаётся из исходных URL, если он ещё доступен.
 
@@ -857,7 +799,7 @@ logging:
 - [ ] Настроены ротация логов и мониторинг диска.
 - [ ] Настроен бэкап SQLite, Redis volume и cookies.
 - [ ] `worker` запущен в одном экземпляре.
-- [ ] Проверены `/health`, metadata-only и реальная загрузка через byedpi.
+- [ ] Проверены `/health`, metadata-only и реальная загрузка (через прокси, если он настроен).
 
 ## Разработка
 
@@ -893,7 +835,7 @@ docker compose up -d
 - Mypy `strict` для `src` и `tests`.
 - Pyright `strict` для `src`; `reportUnknown*` отключены для динамических словарей yt-dlp/Redis, `ANN401` в Ruff — для явного `Any` на внешних границах.
 - UI JS проверяется установленным Deno: `deno fmt --check`, `deno lint`, `deno check`.
-- Pytest: 154 теста, branch coverage с порогом **80%**; текущее покрытие ~81%.
+- Pytest: 143 теста, branch coverage с порогом **80%**; текущее покрытие ~80%.
 - ffmpeg-тесты автоматически пропускаются, если ffmpeg/ffprobe не установлены.
 - CI `.github/workflows/ci.yml`: ruff, mypy, pyright, Deno-проверки UI, тесты с покрытием и `docker compose build`.
 - Release `.github/workflows/release.yml`: multi-arch (`amd64`/`arm64`) сборка и публикация в GHCR по тегу `v*`.
@@ -909,23 +851,6 @@ docker compose build api worker
 docker compose up -d --force-recreate api worker
 ```
 
-Версия byedpi задаётся в `.env`:
-
-```dotenv
-BYEDPI_VERSION=0.17.3
-# Пусто = доверять тегу; SHA = проверить точный коммит
-BYEDPI_COMMIT=
-```
-
-Обновление:
-
-```bash
-docker compose build byedpi
-docker compose up -d --force-recreate byedpi
-```
-
-Пустой `BYEDPI_COMMIT` позволяет собирать любой тег. Если нужна воспроизводимость, укажите SHA из этого тега: сборка упадёт, если тег переехал.
-
 ## Troubleshooting
 
 | Симптом | Что проверить |
@@ -935,8 +860,8 @@ docker compose up -d --force-recreate byedpi
 | `502` | `docker compose logs worker`; ошибка yt-dlp/ffmpeg |
 | `503` | Redis, auth backend или постановка задачи |
 | `507` | свободное место и `MIN_FREE_DISK` |
-| YouTube не открывается | `BYEDPI_ARGS`, `proxy-reset youtube.com`, проверка через `yt-dlp --proxy` |
-| Первый запрос медленный | TLS probe + byedpi; дальше домен в состоянии `proxy` |
+| YouTube не открывается | `PROXY_URL`, `curl -x` из контейнера, проверка через `yt-dlp --proxy` |
+| `/health` показывает `proxy: error` | прокси не слушает адрес, доступный из контейнера |
 | Metadata-only медленный первый раз | выполняется сетевой probe; дальше ответ из SQLite |
 | Аудио/низкое качество качается долго | сначала скачивается полный source |
 | Transcode долгий | CPU, 4K/HDR, `MAX_CONCURRENT_TRANSCODES`, preset/CRF |
@@ -972,9 +897,7 @@ src/media_loader/
   worker.py        # arq: source download, ffmpeg, cleanup
   ytdlp.py         # yt-dlp probe/download, метаданные
   transcode.py     # ffprobe, remux/transcode, ffmpeg progress
-  netcheck.py      # TLS probe и direct/byedpi fallback
-  domain_state.py  # состояние direct/proxy на host
-  proxy_strategies.py  # подбор и хранение стратегий byedpi
+  netcheck.py      # metadata-only probe через PROXY_URL
   store.py         # Redis: source-кэш, job, TTL/LRU, locks
   metadata_db.py   # SQLite JSON-хранилище метаданных
   canonical.py     # канонизация URL и ключи
@@ -983,7 +906,7 @@ src/media_loader/
   quality.py       # quality ladder, clamp, scale
   progress.py      # прогресс загрузки и ffmpeg
   auth.py          # токены и CLI
-  admin.py         # cache-stats, proxy-reset
+  admin.py         # cache-stats
   healthcheck.py   # Docker healthcheck
   schemas.py       # запросы и форматы
   config.py        # настройки
@@ -992,5 +915,4 @@ src/media_loader/
   static/          # index.html, styles.css, app.js, favicon.svg
 
 tests/             # unit/API/ffmpeg/CLI/UI тесты
-docker/            # byedpi Dockerfile и entrypoint
 ```

@@ -166,7 +166,7 @@ async def test_metadata_only_probe_does_not_create_job(
             details={"id": "remote", "uploader": "Remote user", "tags": ["x"]},
         )
 
-    monkeypatch.setattr("media_loader.api.fetch_metadata_with_fallback", fake_metadata)
+    monkeypatch.setattr("media_loader.api.fetch_metadata", fake_metadata)
     app, client, arq = await _client(settings, redis)
     async with app.router.lifespan_context(app):
         response = await client.post(
@@ -354,6 +354,7 @@ async def test_health_endpoint(
     settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    settings.proxy_url = "socks5://proxy.example:1080"
     redis: Any = fakeredis.aioredis.FakeRedis(decode_responses=True)
     app, client, _ = await _client(settings, redis)
 
@@ -372,7 +373,7 @@ async def test_health_endpoint(
     async with app.router.lifespan_context(app):
         response = await client.get("/health")
         assert response.status_code == 200
-        assert response.json()["checks"]["byedpi"] == "ok"
+        assert response.json()["checks"]["proxy"] == "ok"
     await client.aclose()
     await redis.aclose()
 

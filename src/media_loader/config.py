@@ -102,18 +102,8 @@ class Settings(BaseSettings):
     retry_after_seconds: int = 5
 
     redis_url: str = "redis://redis:6379/0"
-    proxy_url: str = "socks5://byedpi:1080"
-    byedpi_strategies_file: Path = Path("/config/byedpi-strategies.conf")
-    byedpi_base_port: int = 1080
-    proxy_state_ttl: int = 24 * 3600
-    proxy_strategy_ttl: int = 24 * 3600
-    proxy_probe_timeout: int = 10
-    proxy_probe_total_timeout: int = 90
-    proxy_probe_lock_ttl: int = 120
-    proxy_probe_lock_wait: int = 30
-    proxy_probe_sample_bytes: int = 256 * 1024
-    direct_socket_timeout: int = 15
-    direct_probe_timeout: int = 5
+    proxy_url: str = ""
+    ytdlp_socket_timeout: int = 15
     ytdlp_youtube_player_clients: str = "default,tv_embedded,web_embedded,mweb,android_vr"
 
     default_video_format: str = "mp4"
@@ -146,12 +136,6 @@ class Settings(BaseSettings):
         "series_cache_ttl",
         "source_lock_ttl",
         "queued_reenqueue_seconds",
-        "proxy_state_ttl",
-        "proxy_strategy_ttl",
-        "proxy_probe_timeout",
-        "proxy_probe_total_timeout",
-        "proxy_probe_lock_ttl",
-        "proxy_probe_lock_wait",
         "failed_retry_seconds",
         "failed_record_ttl",
         "retry_after_seconds",
@@ -162,7 +146,7 @@ class Settings(BaseSettings):
     def _parse_duration_fields(cls, value: object) -> int:
         return parse_duration(value)
 
-    @field_validator("proxy_probe_sample_bytes", "cache_max_size", "min_free_disk", mode="before")
+    @field_validator("cache_max_size", "min_free_disk", mode="before")
     @classmethod
     def _parse_size_field(cls, value: object) -> int:
         return parse_size(value)

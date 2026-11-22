@@ -54,6 +54,20 @@ class ProgressReporter:
     def clear_source(self, source_key: str) -> None:
         self.client.delete(source_progress_key(source_key))
 
+    def source_downloaded_bytes(self, source_key: str) -> int:
+        try:
+            values = self.client.hgetall(source_progress_key(source_key))
+        except Exception:
+            LOGGER.debug("failed to read source progress from Redis", exc_info=True)
+            return 0
+        if not isinstance(values, dict):
+            return 0
+        raw = values.get("downloaded_bytes") or values.get(b"downloaded_bytes") or 0
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return 0
+
     def close(self) -> None:
         if self._owns_client:
             self.client.close()
