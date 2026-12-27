@@ -86,7 +86,12 @@ async def probe_media(path: Path, settings: Settings) -> MediaInfo:
 
     streams = payload.get("streams") or []
     video_stream = next(
-        (item for item in streams if item.get("codec_type") == "video"),
+        (
+            item
+            for item in streams
+            if item.get("codec_type") == "video"
+            and not (item.get("disposition") or {}).get("attached_pic")
+        ),
         None,
     )
     audio_stream = next(
@@ -145,7 +150,7 @@ async def run_ffmpeg(
     stage: str = "transcoding",
 ) -> None:
     if reporter and request_key:
-        reporter.job(request_key, stage=stage, percent=0, _force=True)
+        await reporter.job_async(request_key, stage=stage, percent=0, _force=True)
     process = await asyncio.create_subprocess_exec(
         *command,
         stdout=asyncio.subprocess.PIPE,
@@ -163,7 +168,7 @@ async def run_ffmpeg(
                 if seconds is not None and duration and duration > 0:
                     last_percent = max(0.0, min(100.0, seconds / duration * 100.0))
                     if reporter and request_key:
-                        reporter.job(
+                        await reporter.job_async(
                             request_key,
                             stage=stage,
                             percent=round(last_percent, 2),
@@ -171,7 +176,7 @@ async def run_ffmpeg(
             elif line == "progress=end":
                 last_percent = 100.0
                 if reporter and request_key:
-                    reporter.job(request_key, stage=stage, percent=100.0, _force=True)
+                    await reporter.job_async(request_key, stage=stage, percent=100.0, _force=True)
         await process.wait()
         stderr = await stderr_task
     except asyncio.CancelledError:
@@ -183,7 +188,7 @@ async def run_ffmpeg(
         message = stderr.decode(errors="replace").strip()
         raise DownloadFailedError(f"ffmpeg failed: {message[-2000:] or 'unknown error'}")
     if reporter and request_key:
-        reporter.job(request_key, stage="finalizing", percent=100.0, _force=True)
+        await reporter.job_async(request_key, stage="finalizing", percent=100.0, _force=True)
 
 
 async def remux_to_mkv(source: Path, destination: Path, settings: Settings) -> None:

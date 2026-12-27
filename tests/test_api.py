@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, cast
 
 import fakeredis.aioredis
@@ -523,5 +524,85 @@ async def test_respond_json_download_link(settings: Settings) -> None:
         assert downloaded.headers["cache-control"] == "private, no-store"
 
         assert (await client.get("/downloads/invalid-token")).status_code == 404
+    await client.aclose()
+    await redis.aclose()
+
+
+async def test_expired_source_with_active_job_is_not_deleted(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis: Any = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    url = "https://example.com/video"
+    store = Store(redis, settings)
+    record = _source_record(settings, url)
+    record["expires_at"] = iso(utcnow() - timedelta(seconds=1))
+    await store.save_source(record)
+    await store.mark_source_ready(record)
+    await store.incr_active(str(record["source_key"]))
+
+    async def no_metadata(*args: Any, **kwargs: Any) -> MediaMetadata:
+        raise AssertionError("network metadata must not be needed")
+
+    monkeypatch.setattr("media_loader.api.fetch_metadata", no_metadata)
+    app, client, _ = await _client(settings, redis)
+    async with app.router.lifespan_context(app):
+        response = await client.post("/videos", json={"url": url, "format": "mp4"})
+        assert response.status_code == 202
+        assert Path(str(record["source_path"])).is_file()
+        assert await store.get_source(str(record["source_key"])) is not None
+        assert await store.get_active(str(record["source_key"])) == 1
+    await client.aclose()
+    await redis.aclose()
+
+
+async def test_reenqueue_does_not_replace_job_while_worker_execution_lock_is_held(
+    settings: Settings,
+) -> None:
+    settings.queued_reenqueue_seconds = 0
+    redis: Any = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = Store(redis, settings)
+    app, client, arq = await _client(settings, redis)
+    async with app.router.lifespan_context(app):
+        url = "https://example.com/video"
+        first = await client.post("/videos", json={"url": url, "format": "mkv"})
+        assert first.status_code == 202
+        job_key = request_key(canonicalize_url(url), "video", "mkv", None)
+        token = await store.acquire_lock(f"job:{job_key}", 60)
+        assert token is not None
+        initial_job = await store.get_job(job_key)
+        assert initial_job is not None
+        initial_token = initial_job["arq_token"]
+        try:
+            calls = len(arq.calls)
+            second = await client.post("/videos", json={"url": url, "format": "mkv"})
+            assert second.status_code == 202
+            assert len(arq.calls) == calls
+            saved = await store.get_job(job_key)
+            assert saved is not None
+            assert saved["arq_token"] == initial_token
+            assert len(arq.calls) == 1
+        finally:
+            await redis.delete(store.lock_key(f"job:{job_key}"))
+    await client.aclose()
+    await redis.aclose()
+
+
+async def test_job_keeps_original_network_url_separate_from_canonical(
+    settings: Settings,
+) -> None:
+    redis: Any = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    original = "https://example.com/video?b=2&a=1&signature=keep-order"
+    canonical = canonicalize_url(original)
+    store = Store(redis, settings)
+    app, client, _ = await _client(settings, redis)
+    async with app.router.lifespan_context(app):
+        response = await client.post("/videos", json={"url": original, "format": "mp4"})
+        assert response.status_code == 202
+        job_key = request_key(canonical, "video", "mp4", None)
+        job = await store.get_job(job_key)
+        assert job is not None
+        assert job["url"] == original
+        assert job["canonical_url"] == canonical
     await client.aclose()
     await redis.aclose()

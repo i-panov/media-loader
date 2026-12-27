@@ -32,3 +32,8 @@ class DownloadFailedError(MediaLoaderError):
 class LeaseLostError(MediaLoaderError):
     def __init__(self, message: str = "source lease lost") -> None:
         super().__init__(message, http_status=503, code="lease_lost")
+
+
+class JobCancelledError(MediaLoaderError):
+    def __init__(self, message: str = "job cancelled") -> None:
+        super().__init__(message, http_status=503, code="job_cancelled")

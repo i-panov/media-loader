@@ -58,8 +58,12 @@ def safe_filename(title: str, fallback: str, suffix: str, max_length: int = 180)
     if not cleaned:
         cleaned = fallback or "media"
     suffix = suffix if suffix.startswith(".") else f".{suffix}" if suffix else ""
-    budget = max(1, max_length - len(suffix))
-    return f"{cleaned[:budget]}{suffix}"
+    budget = max(1, max_length - len(suffix.encode("utf-8")))
+    while cleaned and len(cleaned.encode("utf-8")) > budget:
+        cleaned = cleaned[:-1]
+    if not cleaned:
+        cleaned = fallback or "media"
+    return f"{cleaned}{suffix}"
 
 
 def atomic_move(source: Path, destination: Path) -> None:

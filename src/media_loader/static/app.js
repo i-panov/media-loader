@@ -57,6 +57,8 @@ const state = {
   config: fallbackConfig,
   token: readToken(),
   controller: null,
+  previewController: null,
+  generation: 0,
   timer: null,
   running: false,
   request: null,
@@ -631,6 +633,11 @@ function stopPolling() {
     state.controller.abort();
     state.controller = null;
   }
+  if (state.previewController) {
+    state.previewController.abort();
+    state.previewController = null;
+  }
+  state.generation += 1;
 }
 
 function schedulePoll(seconds) {
@@ -814,6 +821,9 @@ function formatServerDetail(data, status) {
 
 async function previewEpisodes(params) {
   stopPolling();
+  const generation = state.generation;
+  const controller = new AbortController();
+  state.previewController = controller;
   hideSelection();
   state.preview = null;
   showFormError("");
@@ -840,12 +850,16 @@ async function previewEpisodes(params) {
         ...authHeaders(),
       },
       body: JSON.stringify(bodyFromParams(params, true)),
+      signal: controller.signal,
     });
+    const data = await parseJson(response);
+    if (generation !== state.generation) {
+      return;
+    }
     if (response.status === 401) {
       handleAuthError();
       return;
     }
-    const data = await parseJson(response);
     if (response.status === 200 && Array.isArray(data.episodes)) {
       state.preview = { params, data };
       setBusy(false);
@@ -869,11 +883,18 @@ async function previewEpisodes(params) {
     }
     setBusy(false);
     renderError(formatServerDetail(data, response.status));
-  } catch {
+  } catch (error) {
+    if (error?.name === "AbortError" || generation !== state.generation) {
+      return;
+    }
     setBusy(false);
     renderError(
       "Не удалось проверить список серий. Проверьте сеть и повторите.",
     );
+  } finally {
+    if (state.previewController === controller) {
+      state.previewController = null;
+    }
   }
 }
 

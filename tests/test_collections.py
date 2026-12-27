@@ -147,6 +147,7 @@ async def test_process_collection_marks_episodes_ready(
     assert [episode["status"] for episode in saved["episodes"]] == ["ready", "ready"]
     assert seen == [1, 2]
     assert saved["expires_at"]
+    await ctx["metadata_db"].close()
     await redis.aclose()
 
 
@@ -184,6 +185,7 @@ async def test_process_collection_keeps_partial_success(
     assert saved["episodes_ready"] == 1
     assert saved["episodes_failed"] == 1
     assert saved["episodes"][1]["error"] == "boom"
+    await ctx["metadata_db"].close()
     await redis.aclose()
 
 
@@ -215,6 +217,7 @@ async def test_process_collection_fails_when_all_episodes_fail(
     assert saved is not None
     assert saved["status"] == "failed"
     assert saved["error_code"] == "collection_failed"
+    await ctx["metadata_db"].close()
     await redis.aclose()
 
 
@@ -266,6 +269,7 @@ async def test_process_collection_reuses_ready_episode(
     assert saved["status"] == "ready"
     assert saved["episodes"][0]["title"] == "Old episode"
     assert saved["episodes_ready"] == 1
+    await ctx["metadata_db"].close()
     await redis.aclose()
 
 
@@ -612,3 +616,146 @@ async def test_recover_incomplete_collection_marks_failed(settings: Settings) ->
     assert saved["status"] == "failed"
     assert saved["error_code"] == "worker_restarted"
     await redis.aclose()
+
+
+async def test_collection_waits_for_existing_processing_episode(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis: Any = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    collections = CollectionStore(redis, settings)
+    ctx = _worker_ctx(settings, redis, collections)
+    record = _collection_record(settings, count=1)
+    assert await collections.create_nx(record)
+    episode = record["episodes"][0]
+    existing = {
+        "request_key": episode["request_key"],
+        "source_key": episode["source_key"],
+        "status": "processing",
+        "stage": "processing",
+        "output_path": "",
+    }
+    await store_job(ctx, existing)
+    waits = 0
+
+    async def fake_wait(store: Store, request_key: str, timeout: float) -> dict[str, Any]:
+        nonlocal waits
+        waits += 1
+        if waits == 1:
+            return {**existing, "status": "processing"}
+        ready = {**existing, "status": "ready", "title": "Finished externally"}
+        path = ctx["store"].job_dir(request_key) / "ready.mp4"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"ready")
+        ready["output_path"] = str(path)
+        await ctx["store"].save_job(ready)
+        return ready
+
+    async def must_not_process(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("collection must not duplicate an existing processing episode")
+
+    monkeypatch.setattr(worker, "_wait_for_job", fake_wait)
+    monkeypatch.setattr(worker, "_process_job", must_not_process)
+    await worker.process_collection(ctx, record["collection_key"])
+
+    saved = await collections.get(record["collection_key"])
+    assert saved is not None
+    assert saved["status"] == "ready"
+    assert saved["episodes_ready"] == 1
+    assert saved["episodes_failed"] == 0
+    assert waits == 2
+    await ctx["metadata_db"].close()
+    await redis.aclose()
+
+
+async def store_job(ctx: dict[str, Any], job: dict[str, Any]) -> None:
+    await ctx["store"].save_job(job)
+
+
+async def test_collection_cancellation_marks_collection_failed(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis: Any = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    collections = CollectionStore(redis, settings)
+    ctx = _worker_ctx(settings, redis, collections)
+    record = _collection_record(settings, count=1)
+    assert await collections.create_nx(record)
+    entered = asyncio.Event()
+
+    async def blocked_process(*args: Any, **kwargs: Any) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(worker, "_process_job", blocked_process)
+    task = asyncio.create_task(worker.process_collection(ctx, record["collection_key"]))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    saved = await collections.get(record["collection_key"])
+    assert saved is not None
+    assert saved["status"] == "failed"
+    assert saved["error_code"] == "job_cancelled"
+    await ctx["metadata_db"].close()
+    await redis.aclose()
+
+
+async def test_collection_reenqueue_blocked_by_execution_lock(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings.queued_reenqueue_seconds = 0
+    monkeypatch.setattr(api, "resolve_collection", lambda *args: _spec())
+    redis: Any = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    arq = FakeArq()
+    app, client = await _api_client(settings, redis, arq)
+    try:
+        async with app.router.lifespan_context(app):
+            payload = {"url": "https://example.com/series", "scope": "season"}
+            first = await client.post("/videos", json=payload)
+            assert first.status_code == 202
+            assert len(arq.calls) == 1
+            collection_key_value = str(arq.calls[0][1][0])
+            store: Store = app.state.store
+            lock_name = f"collection:{collection_key_value}"
+            token = await store.acquire_lock(lock_name, 60)
+            assert token is not None
+            try:
+                second = await client.post("/videos", json=payload)
+                assert second.status_code == 202
+                assert len(arq.calls) == 1
+            finally:
+                await redis.delete(store.lock_key(lock_name))
+    finally:
+        await client.aclose()
+        await redis.aclose()
+
+
+async def test_collection_reenqueue_updates_token_when_not_running(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings.queued_reenqueue_seconds = 0
+    monkeypatch.setattr(api, "resolve_collection", lambda *args: _spec())
+    redis: Any = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    arq = FakeArq()
+    app, client = await _api_client(settings, redis, arq)
+    try:
+        async with app.router.lifespan_context(app):
+            payload = {"url": "https://example.com/series", "scope": "season"}
+            assert (await client.post("/videos", json=payload)).status_code == 202
+            collection_key_value = str(arq.calls[0][1][0])
+            collections = app.state.collections
+            initial = await collections.get(collection_key_value)
+            assert initial is not None
+            assert (await client.post("/videos", json=payload)).status_code == 202
+            updated = await collections.get(collection_key_value)
+            assert updated is not None
+            assert updated["arq_token"] != initial["arq_token"]
+            assert updated["arq_job_id"] != initial["arq_job_id"]
+            assert len(arq.calls) == 2
+    finally:
+        await client.aclose()
+        await redis.aclose()

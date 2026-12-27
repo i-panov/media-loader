@@ -310,3 +310,49 @@ async def test_download_token_concurrency(settings: Settings) -> None:
     assert len(set(tokens)) == 1
     assert await store.resolve_download_token(tokens[0]) == "job1"
     await redis.aclose()
+
+
+async def test_cleanup_preserves_size_accounting_when_source_record_expired(
+    settings: Settings,
+) -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = Store(redis, settings)
+    record = await _create_source(store, settings, "expired-record", 17)
+    await redis.delete("ml:source:expired-record")
+
+    result = await store.cleanup_sources()
+
+    assert result["removed"] + result["orphaned"] >= 1
+    assert not Path(record["source_path"]).exists()
+    assert (await store.cache_stats())["size"] == 0
+    await redis.aclose()
+
+
+async def test_orphan_cleanup_preserves_size_accounting(settings: Settings) -> None:
+    from media_loader.store import SOURCE_TTL_ZSET
+
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = Store(redis, settings)
+    await _create_source(store, settings, "orphan-size", 23)
+    await redis.delete("ml:source:orphan-size")
+    await redis.zrem(SOURCE_TTL_ZSET, "orphan-size")
+
+    await store.cleanup_sources()
+
+    assert (await store.cache_stats())["size"] == 0
+    await redis.aclose()
+
+
+async def test_startup_recovery_clears_stale_execution_locks(settings: Settings) -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = Store(redis, settings)
+    assert await store.acquire_lock("job:stale", 3600) is not None
+    assert await store.acquire_lock("collection:stale", 3600) is not None
+    assert await store.acquire_lock("source:keep", 3600) is not None
+
+    await store.clear_execution_locks()
+
+    assert not await redis.exists(store.lock_key("job:stale"))
+    assert not await redis.exists(store.lock_key("collection:stale"))
+    assert await redis.exists(store.lock_key("source:keep")) == 1
+    await redis.aclose()

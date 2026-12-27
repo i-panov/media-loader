@@ -125,7 +125,7 @@ Redis (все ключи с префиксом `ml:`):
 | `ml:collection:` | записи коллекций (сезон/сериал), статусы серий |
 | `ml:series:` | кэш разрешённого списка сезонов/серий |
 | `ml:download:` / `ml:download-job:` | download-токен ↔ job |
-| `ml:lock:` | локи (source, probe) |
+| `ml:lock:` | локи (source, probe, execution lock job/коллекции) |
 | `ml:auth:names`, `ml:auth:token:` | имена и SHA-256-хэши токенов |
 
 ## Инварианты, которые нельзя ломать
@@ -140,8 +140,12 @@ Redis (все ключи с префиксом `ml:`):
    rename/hardlink оставались атомарными. Проверяйте пути через `is_within`.
 4. **Один worker.** Startup-recovery и source-lock lease не распределённые. Не запускайте
    `docker compose up --scale worker=2` и не добавляйте второй worker без переработки координации.
-5. **Lease.** При потере source-lock worker обязан прекратить запись (`LeaseLostError`), а не
-   продолжать. Heartbeat и проверки `owns_lock` — часть контракта.
+5. **Lease и execution lock.** При потере source-lock worker обязан прекратить запись (`LeaseLostError`),
+   а не продолжать. Heartbeat и проверки `owns_lock` до и после публикации source — часть контракта.
+   Выполнение job/коллекции защищено `ml:lock:job:*` / `ml:lock:collection:*`, а повторный enqueue
+   использует WATCH/MULTI и сверяет `arq_token`. Startup удаляет оставшиеся execution lock при
+   допущении одного worker. При отмене arq поток yt-dlp останавливается по `cancel_event` и
+   дожидается завершения до удаления temp и освобождения lock; job получает `job_cancelled`.
 6. **Типизированные ошибки.** Новые сбои оформляйте наследниками `MediaLoaderError`
    ([errors.py](src/media_loader/errors.py)) с `http_status` и `code`; worker сохраняет их в job,
    API отдаёт клиенту `4xx/5xx` + `error_code`. Не глотайте исключения молча.
@@ -152,8 +156,9 @@ Redis (все ключи с префиксом `ml:`):
    при необходимости валидатор длительности/размера (`24h`, `5GB`, `256KiB`), строка в
    [.env.example](.env.example) и таблица в README. Compose пробрасывает `.env` через `env_file`.
 9. **Async-границы.** FastAPI и arq асинхронные. Блокирующие вызовы (yt-dlp, синхронный `httpx`,
-   `sqlite3`, синхронный Redis прогресса, `shutil`) запускайте через `asyncio.to_thread`; ffmpeg и
-   ffprobe — через `asyncio.create_subprocess_exec`. Блокировка event loop ломает polling.
+   `sqlite3`, синхронный Redis прогресса, `shutil`) запускайте через `asyncio.to_thread`; для прогресса
+   из event loop используйте `ProgressReporter.job_async`/`clear_source_async`. ffmpeg и ffprobe —
+   через `asyncio.create_subprocess_exec`. Блокировка event loop ломает polling и heartbeat lease.
 10. **Прогресс ffmpeg.** Команды должны содержать `-progress pipe:1 -nostats`; `run_ffmpeg` парсит
     `out_time=` и `progress=end`. Сохраняйте этот контракт при изменении команд.
 11. **Идемпотентность job'ов.** Создание через `create_job_nx`, arq job id = `<request_key>:<token>`,
@@ -218,8 +223,9 @@ Redis (все ключи с префиксом `ml:`):
   ручная миграция), тест. Автоматических миграций нет.
 - **UI:** правится только `static/`; после правок — `deno fmt`, `deno lint`, `deno check`.
   Токен хранится в `localStorage`, polling — повторный `POST` с `respond_json=true`.
-- **Прокси:** единственная точка — `PROXY_URL`; не добавляйте сюда перебор стратегий, DPI-логику
-  и per-host состояния. Подбор параметров — задача внешнего инструмента.
+- **Прокси:** единственная точка — `PROXY_URL`; он передаётся и в yt-dlp, и в httpx resolver’ы сериалов.
+  Не добавляйте сюда перебор стратегий, DPI-логику и per-host состояния. Подбор параметров — задача
+  внешнего инструмента.
 
 ## Тесты: правила и паттерны
 
@@ -300,7 +306,11 @@ docker compose exec -T api media-loader-auth create --name dev --quiet
 - Пути из job-записей всегда проверяйте на принадлежность каталогу (`is_within`): они приходят из
   Redis, а не из доверенного источника.
 - Download-токен — секрет и capability URL: не логируйте его и не публикуйте ссылку (в UI он живёт
-  в пути `/downloads/<token>`, а не в query).
+  в пути `/downloads/<token>`, а не в query). Поэтому uvicorn запускается с `--no-access-log`; при
+  смене команды запуска не включайте лог путей с токеном обратно.
+- `canonical_url` используется для ключей и source identity, но `job["url"]` сохраняет исходный URL
+  запроса и передаётся в загрузку: сортировка query канонизации не должна ломать подписанные URL.
+- `safe_filename` ограничивает результат по UTF-8-байтам с учётом suffix, а не по числу символов.
 - `get_settings()` кэширован (`lru_cache`), а `WorkerSettings` читает настройки на import time;
   в тестах создавайте `Settings(...)` напрямую, а не меняйте окружение после импорта.
 - `README.md` большой и подробный, но числа/детали могут устаревать — сверяйтесь с кодом.

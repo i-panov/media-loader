@@ -988,3 +988,318 @@ async def test_process_request_ignores_stale_arq_token(
     assert stored["status"] == "queued"
     await db.close()
     await redis.aclose()
+
+
+async def test_download_source_cancellation_waits_for_thread(
+    tmp_path: Path,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = Store(redis, settings)
+    reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
+    started = threading.Event()
+    stopped = threading.Event()
+    cancel_event = threading.Event()
+
+    def fake_download(*args: Any, **kwargs: Any) -> DownloadResult:
+        cancel = kwargs["cancel_event"]
+        started.set()
+        while not cancel.wait(0.01):
+            pass
+        stopped.set()
+        raise LeaseLostError
+
+    monkeypatch.setattr(worker, "download_source", fake_download)
+    task = asyncio.create_task(
+        worker._download_source(
+            _job(),
+            "source1",
+            "https://example.com/video",
+            tmp_path / "download",
+            settings,
+            store,
+            reporter,
+            cancel_event,
+        )
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert stopped.is_set()
+    finally:
+        cancel_event.set()
+        if not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await asyncio.to_thread(stopped.wait, 2)
+        reporter.close()
+        await redis.aclose()
+
+
+async def test_process_job_cancellation_marks_failed_and_releases_active(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = Store(redis, settings)
+    db = MetadataDatabase(settings.metadata_db_path)
+    job = _job(request_key="cancel-job")
+    job["status"] = "processing"
+    await store.save_job(job)
+    entered = asyncio.Event()
+
+    async def blocked_ensure(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        entered.set()
+        await asyncio.Event().wait()
+        return {}
+
+    monkeypatch.setattr(worker, "ensure_source", blocked_ensure)
+    task = asyncio.create_task(
+        worker._process_job(
+            settings,
+            store,
+            db,
+            asyncio.Semaphore(1),
+            job,
+        )
+    )
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    saved = await store.get_job("cancel-job")
+    assert saved is not None
+    assert saved["status"] == "failed"
+    assert saved["error_code"] == "job_cancelled"
+    assert await store.get_active("source1") == 0
+    await db.close()
+    await redis.aclose()
+
+
+async def test_store_source_lost_lease_after_second_probe_does_not_publish(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings.min_free_disk = 0
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = Store(redis, settings)
+    db = MetadataDatabase(settings.metadata_db_path)
+    reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
+
+    async def fake_download(
+        job: dict[str, Any],
+        source_key: str,
+        canonical_url: str,
+        temp_dir: Path,
+        *args: Any,
+        **kwargs: Any,
+    ) -> worker.AttemptResult:
+        path = temp_dir / "download.mkv"
+        path.write_bytes(b"source")
+        return worker.AttemptResult(_result(path), via_proxy=False)
+
+    async def fake_probe(path: Path, settings: Settings) -> MediaInfo:
+        del settings
+        return MediaInfo(
+            path=path,
+            has_video=True,
+            has_audio=True,
+            width=1280,
+            height=720,
+            video_codec="h264",
+            audio_codec="aac",
+            duration=10.0,
+            format_name="matroska",
+        )
+
+    checks = iter((True, True, False))
+
+    async def owns_lock(name: str, token: str) -> bool:
+        del name, token
+        return next(checks, False)
+
+    monkeypatch.setattr(worker, "_download_source", fake_download)
+    monkeypatch.setattr(worker, "probe_media", fake_probe)
+    monkeypatch.setattr(store, "owns_lock", owns_lock)
+    try:
+        with pytest.raises(LeaseLostError):
+            await worker._store_source(
+                _job(),
+                "source1",
+                "https://example.com/video",
+                settings,
+                store,
+                reporter,
+                db,
+                "source:source1",
+                "token",
+                threading.Event(),
+            )
+        saved = await store.get_source("source1")
+        assert saved is not None
+        assert saved["status"] != "ready"
+    finally:
+        reporter.close()
+        await db.close()
+        await redis.aclose()
+
+
+async def test_ensure_source_waits_for_active_expired_source(
+    tmp_path: Path,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = Store(redis, settings)
+    source_path = settings.cache_dir / "source1" / "source.mkv"
+    source_path.parent.mkdir(parents=True)
+    source_path.write_bytes(b"source")
+    expired = _source_record(source_path)
+    expired["expires_at"] = iso(utcnow() - timedelta(seconds=1))
+    await store.save_source(expired)
+    await store.mark_source_ready(expired)
+    await store.incr_active("source1")
+    reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
+    db = MetadataDatabase(settings.metadata_db_path)
+    stored = False
+
+    async def release_other_user() -> None:
+        await asyncio.sleep(0.05)
+        await store.decr_active("source1")
+
+    release_task = asyncio.create_task(release_other_user())
+
+    async def fake_store_source(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal stored
+        assert await store.get_active("source1") == 0
+        stored = True
+        ready = _source_record(source_path)
+        await store.save_source(ready)
+        await store.mark_source_ready(ready)
+        return ready
+
+    monkeypatch.setattr(worker, "_store_source", fake_store_source)
+    result = await worker.ensure_source(
+        _job(),
+        "source1",
+        "https://example.com/video",
+        settings,
+        store,
+        reporter,
+        db,
+    )
+    await release_task
+    assert result["status"] == "ready"
+    assert stored is True
+    assert await store.get_active("source1") == 1
+    reporter.close()
+    await db.close()
+    await redis.aclose()
+
+
+async def test_process_job_downloads_from_original_network_url(
+    tmp_path: Path,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from media_loader.canonical import canonicalize_url
+
+    original = "https://example.com/video?b=2&a=1&signature=keep-order"
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = Store(redis, settings)
+    db = MetadataDatabase(settings.metadata_db_path)
+    source_path = tmp_path / "source.mkv"
+    source_path.write_bytes(b"source")
+    source = _source_record(source_path)
+    job = _job(request_key="signed-job")
+    job.update(url=original, canonical_url=canonicalize_url(original))
+    captured: list[str] = []
+
+    async def fake_ensure(
+        job_arg: dict[str, Any],
+        source_key: str,
+        canonical_url: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        captured.append(str(kwargs.get("download_url") or canonical_url))
+        return source
+
+    async def fake_derive(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(worker, "ensure_source", fake_ensure)
+    monkeypatch.setattr(worker, "_derive", fake_derive)
+    await worker._process_job(settings, store, db, asyncio.Semaphore(1), job)
+    assert captured == [original]
+    await db.close()
+    await redis.aclose()
+
+
+async def test_multiple_jobs_waiting_for_expired_source_do_not_deadlock(
+    tmp_path: Path,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = Store(redis, settings)
+    db = MetadataDatabase(settings.metadata_db_path)
+    source_path = settings.cache_dir / "source1" / "source.mkv"
+    source_path.parent.mkdir(parents=True)
+    source_path.write_bytes(b"old")
+    expired = _source_record(source_path)
+    expired["expires_at"] = iso(utcnow() - timedelta(seconds=1))
+    await store.save_source(expired)
+    await store.mark_source_ready(expired)
+    downloads = 0
+
+    async def fake_store_source(
+        job: dict[str, Any],
+        source_key: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        nonlocal downloads
+        downloads += 1
+        await asyncio.sleep(0.02)
+        source_path.parent.mkdir(parents=True, exist_ok=True)
+        source_path.write_bytes(b"new")
+        ready = _source_record(source_path)
+        ready["source_key"] = source_key
+        await store.save_source(ready)
+        await store.mark_source_ready(ready)
+        return ready
+
+    async def fake_derive(job: dict[str, Any], *args: Any, **kwargs: Any) -> None:
+        job["status"] = "ready"
+
+    monkeypatch.setattr(worker, "_store_source", fake_store_source)
+    monkeypatch.setattr(worker, "_derive", fake_derive)
+    try:
+        jobs = [_job(request_key="waiter-a"), _job(request_key="waiter-b")]
+        await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    worker._process_job(
+                        settings,
+                        store,
+                        db,
+                        asyncio.Semaphore(1),
+                        job,
+                    )
+                    for job in jobs
+                )
+            ),
+            timeout=5,
+        )
+        assert downloads == 1
+        assert all(job["status"] == "ready" for job in jobs)
+        assert await store.get_active("source1") == 0
+    finally:
+        await db.close()
+        await redis.aclose()

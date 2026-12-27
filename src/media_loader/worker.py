@@ -22,6 +22,7 @@ from media_loader.config import Settings, get_settings
 from media_loader.errors import (
     DiskFullError,
     DownloadFailedError,
+    JobCancelledError,
     LeaseLostError,
     MediaLoaderError,
     UnsupportedMediaError,
@@ -130,8 +131,8 @@ async def _download_source(
             download_started_at=job.get("download_started_at") or iso(utcnow()),
         )
         await _save_job(store, job)
-        reporter.clear_source(source_key)
-        reporter.job(
+        await reporter.clear_source_async(source_key)
+        await reporter.job_async(
             str(job["request_key"]),
             stage="downloading",
             percent=0,
@@ -140,18 +141,27 @@ async def _download_source(
         if temp_dir.exists():
             await asyncio.to_thread(_clear_directory, temp_dir)
         try:
-            result = await asyncio.to_thread(
-                download_source,
-                canonical_url,
-                temp_dir,
-                proxy,
-                settings,
-                reporter,
-                source_key,
-                fast_fail=False,
-                cancel_event=cancel_event,
-                player_client=player_client,
+            download_task = asyncio.create_task(
+                asyncio.to_thread(
+                    download_source,
+                    canonical_url,
+                    temp_dir,
+                    proxy,
+                    settings,
+                    reporter,
+                    source_key,
+                    fast_fail=False,
+                    cancel_event=cancel_event,
+                    player_client=player_client,
+                )
             )
+            try:
+                result = await asyncio.shield(download_task)
+            except asyncio.CancelledError:
+                cancel_event.set()
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(download_task)
+                raise
             return AttemptResult(
                 result=result,
                 via_proxy=use_proxy,
@@ -200,7 +210,9 @@ async def _store_source(
     lock_name: str,
     lock_token: str,
     cancel_event: threading.Event,
+    download_url: str | None = None,
 ) -> dict[str, Any]:
+    network_url = download_url or canonical_url
     temp_dir = Path(tempfile.mkdtemp(prefix=f"source-{source_key}-", dir=settings.tmp_dir))
     now = utcnow()
     record: dict[str, Any] = {
@@ -252,7 +264,7 @@ async def _store_source(
         attempt = await _download_source(
             job,
             source_key,
-            canonical_url,
+            network_url,
             temp_dir,
             settings,
             store,
@@ -276,10 +288,14 @@ async def _store_source(
         if cancel_event.is_set() or not await store.owns_lock(lock_name, lock_token):
             raise LeaseLostError
         media = await probe_media(staged, settings)
+        if cancel_event.is_set() or not await store.owns_lock(lock_name, lock_token):
+            raise LeaseLostError
         cache_dir = store.source_dir(source_key)
         await asyncio.to_thread(cache_dir.mkdir, parents=True, exist_ok=True)
         destination = cache_dir / staged.name
         await asyncio.to_thread(atomic_move, staged, destination)
+        if cancel_event.is_set() or not await store.owns_lock(lock_name, lock_token):
+            raise LeaseLostError
         meta = attempt.result.metadata
         title = meta.title
         ext = destination.suffix.lower().lstrip(".") or "mkv"
@@ -340,9 +356,18 @@ async def _store_source(
             available_qualities=record.get("available_qualities") or [],
             metadata_details=record.get("metadata_details") or {},
         )
-        reporter.job(str(job["request_key"]), stage="merging", percent=100, _force=True)
+        await reporter.job_async(str(job["request_key"]), stage="merging", percent=100, _force=True)
         return record
     except LeaseLostError:
+        raise
+    except asyncio.CancelledError:
+        cancel_event.set()
+        record.update(
+            status="failed",
+            finished_at=iso(utcnow()),
+            error="source download cancelled",
+        )
+        await asyncio.shield(store.save_source(record))
         raise
     except Exception as exc:
         if cancel_event.is_set() or not await store.owns_lock(lock_name, lock_token):
@@ -390,17 +415,21 @@ async def ensure_source(
     store: Store,
     reporter: ProgressReporter,
     metadata_db: MetadataDatabase,
+    download_url: str | None = None,
 ) -> dict[str, Any]:
+    network_url = download_url or canonical_url
     deadline = time.monotonic() + settings.job_timeout
+
+    async def use_source(source: dict[str, Any]) -> dict[str, Any]:
+        await store.mark_source_access(source_key)
+        await store.incr_active(source_key)
+        return source
+
     while True:
         source = await store.get_source(source_key)
         if _source_is_ready(source):
             assert source is not None
-            await store.mark_source_access(source_key)
-            return source
-        if source and source.get("status") in {"failed", "ready"}:
-            await store.delete_source(source_key, force=True)
-
+            return await use_source(source)
         lock_name = store.source_lock_name(source_key)
         lock = await store.acquire_lock(lock_name, settings.source_lock_ttl)
         if lock:
@@ -418,11 +447,11 @@ async def ensure_source(
                 source = await store.get_source(source_key)
                 if _source_is_ready(source):
                     assert source is not None
-                    await store.mark_source_access(source_key)
-                    return source
-                if source:
-                    await store.delete_source(source_key, force=True)
-                return await _store_source(
+                    return await use_source(source)
+                if source and not await store.delete_source(source_key):
+                    await asyncio.sleep(0.5)
+                    continue
+                stored = await _store_source(
                     job,
                     source_key,
                     canonical_url,
@@ -433,7 +462,9 @@ async def ensure_source(
                     lock_name,
                     lock,
                     cancel_event,
+                    download_url=network_url,
                 )
+                return await use_source(stored)
             finally:
                 heartbeat.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -451,8 +482,7 @@ async def ensure_source(
             source = await store.get_source(source_key)
             if _source_is_ready(source):
                 assert source is not None
-                await store.mark_source_access(source_key)
-                return source
+                return await use_source(source)
             if source and source.get("status") in {"failed", "ready"}:
                 break
             if not await store.redis.exists(store.lock_key(store.source_lock_name(source_key))):
@@ -564,7 +594,7 @@ async def _derive(
     job["progress"] = {"percent": 100.0, "stage": "ready"}
     job["expires_at"] = iso(utcnow() + timedelta(seconds=ttl))
     await store.save_job(job, ttl=ttl)
-    reporter.job(str(job["request_key"]), stage="ready", percent=100, _force=True)
+    await reporter.job_async(str(job["request_key"]), stage="ready", percent=100, _force=True)
 
 
 async def _process_job(
@@ -577,7 +607,7 @@ async def _process_job(
     source_key = str(job["source_key"])
     canonical_url = str(job["canonical_url"])
     reporter = ProgressReporter(settings)
-    await store.incr_active(source_key)
+    source_active = False
     try:
         source = await ensure_source(
             job,
@@ -587,8 +617,10 @@ async def _process_job(
             store,
             reporter,
             metadata_db,
+            download_url=str(job.get("url") or canonical_url),
         )
-        await store.mark_source_access(source_key)
+        source_active = True
+        job["source_active"] = True
         now = iso(utcnow())
         job.update(
             status="processing",
@@ -607,6 +639,9 @@ async def _process_job(
         await _save_job(store, job)
         async with transcode_sem:
             await _derive(job, source, settings, store, reporter)
+    except asyncio.CancelledError:
+        await asyncio.shield(_fail_job(store, job, JobCancelledError()))
+        raise
     except MediaLoaderError as exc:
         await _fail_job(store, job, exc)
     except Exception as exc:
@@ -614,7 +649,8 @@ async def _process_job(
         await _fail_job(store, job, exc)
     finally:
         reporter.close()
-        await store.decr_active(source_key)
+        if source_active:
+            await store.decr_active(source_key)
 
 
 async def process_request(
@@ -626,22 +662,30 @@ async def process_request(
     store: Store = ctx["store"]
     transcode_sem: asyncio.Semaphore = ctx["transcode_sem"]
     metadata_db: MetadataDatabase = ctx["metadata_db"]
-    job = await store.get_job(request_key)
-    if not job:
-        LOGGER.warning("job %s disappeared before processing", request_key)
+    lock_name = f"job:{request_key}"
+    lock_token = await store.acquire_lock(lock_name, settings.job_timeout)
+    if lock_token is None:
+        LOGGER.info("job %s is already being executed", request_key)
         return
-    if arq_token and job.get("arq_token") and arq_token != job["arq_token"]:
-        LOGGER.info("stale arq job %s ignored", request_key)
-        return
-    if job.get("status") in {"ready", "failed"}:
-        return
-    await _process_job(
-        settings,
-        store,
-        metadata_db,
-        transcode_sem,
-        job,
-    )
+    try:
+        job = await store.get_job(request_key)
+        if not job:
+            LOGGER.warning("job %s disappeared before processing", request_key)
+            return
+        if arq_token and job.get("arq_token") and arq_token != job["arq_token"]:
+            LOGGER.info("stale arq job %s ignored", request_key)
+            return
+        if job.get("status") in {"ready", "failed"}:
+            return
+        await _process_job(
+            settings,
+            store,
+            metadata_db,
+            transcode_sem,
+            job,
+        )
+    finally:
+        await store.release_lock(lock_name, lock_token)
 
 
 async def _wait_for_job(
@@ -735,6 +779,24 @@ async def process_collection(
 ) -> None:
     settings: Settings = ctx["settings"]
     store: Store = ctx["store"]
+    lock_name = f"collection:{collection_key}"
+    lock_token = await store.acquire_lock(lock_name, settings.collection_job_timeout)
+    if lock_token is None:
+        LOGGER.info("collection %s is already being executed", collection_key)
+        return
+    try:
+        await _process_collection(ctx, collection_key, arq_token)
+    finally:
+        await store.release_lock(lock_name, lock_token)
+
+
+async def _process_collection(
+    ctx: dict[str, Any],
+    collection_key: str,
+    arq_token: str | None = None,
+) -> None:
+    settings: Settings = ctx["settings"]
+    store: Store = ctx["store"]
     collections: CollectionStore = ctx["collections"]
     transcode_sem: asyncio.Semaphore = ctx["transcode_sem"]
     metadata_db: MetadataDatabase = ctx["metadata_db"]
@@ -790,11 +852,13 @@ async def process_collection(
                     await store.save_job(existing, ttl=settings.collection_ttl)
                     job = existing
                 else:
-                    waited = await _wait_for_job(
-                        store,
-                        request_key_value,
-                        settings.retry_after_seconds * 12,
-                    )
+                    waited: dict[str, Any] | None = existing
+                    while waited and waited.get("status") not in {"ready", "failed"}:
+                        waited = await _wait_for_job(
+                            store,
+                            request_key_value,
+                            settings.job_timeout,
+                        )
                     if (
                         waited
                         and waited.get("status") == "ready"
@@ -807,14 +871,6 @@ async def process_collection(
                         )
                         await store.save_job(waited, ttl=settings.collection_ttl)
                         _apply_job_to_episode(episode, waited)
-                        _update_collection_counts(collection)
-                        await collections.save(collection)
-                        continue
-                    if waited and waited.get("status") not in {"ready", "failed"}:
-                        episode.update(
-                            status="failed",
-                            error="episode is already being processed by another request",
-                        )
                         _update_collection_counts(collection)
                         await collections.save(collection)
                         continue
@@ -848,6 +904,18 @@ async def process_collection(
             collection["current"] = None
             _update_collection_counts(collection)
             await collections.save(collection)
+    except asyncio.CancelledError:
+        collection.update(
+            status="failed",
+            stage="failed",
+            error="collection job cancelled",
+            error_code="job_cancelled",
+            finished_at=iso(utcnow()),
+        )
+        collection["progress"] = {"percent": None, "stage": "failed"}
+        collection["current"] = None
+        await asyncio.shield(collections.save(collection))
+        raise
     except Exception as exc:
         LOGGER.exception("collection %s failed", collection_key)
         collection.update(
@@ -911,6 +979,7 @@ async def startup(ctx: dict[str, Any]) -> None:
     ctx["collections"] = CollectionStore(redis, settings)
     ctx["metadata_db"] = MetadataDatabase(settings.metadata_db_path)
     ctx["transcode_sem"] = asyncio.Semaphore(settings.max_concurrent_transcodes)
+    await ctx["store"].clear_execution_locks()
     recovered = await ctx["store"].recover_incomplete_jobs()
     if recovered:
         LOGGER.warning("recovered %s incomplete jobs after worker restart", recovered)

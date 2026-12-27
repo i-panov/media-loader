@@ -202,13 +202,14 @@ def _new_job_record(
     canonical_url: str,
     key: str,
     source_key_value: str,
+    network_url: str | None = None,
 ) -> dict[str, Any]:
     now = iso(utcnow())
     source_ready = bool(source and source.get("status") == "ready")
     return {
         "request_key": key,
         "source_key": source_key_value,
-        "url": canonical_url,
+        "url": network_url or canonical_url,
         "canonical_url": canonical_url,
         "media_type": resolved_media_type,
         "format": resolved_format,
@@ -410,16 +411,26 @@ async def _enqueue_request_job(
     store: Store,
     job: dict[str, Any],
     job_key: str,
+    expected_token: str | None = None,
 ) -> bool:
     for _ in range(3):
         token = uuid.uuid4().hex
         arq_job_id = f"{job_key}:{token}"
-        job.update(
+        candidate = dict(job)
+        candidate.update(
             arq_token=token,
             arq_job_id=arq_job_id,
             last_enqueued_at=iso(utcnow()),
         )
-        await store.save_job(job)
+        if expected_token is None:
+            await store.save_job(candidate)
+        elif not await store.requeue_job(
+            candidate,
+            expected_token,
+            store.settings.job_timeout + store.settings.job_ttl,
+        ):
+            return False
+        job.update(candidate)
         try:
             result = await arq.enqueue_job(
                 "process_request",
@@ -433,6 +444,8 @@ async def _enqueue_request_job(
         if result is not None:
             return True
         await store.clear_arq_job(arq_job_id)
+        if expected_token is not None:
+            expected_token = token
     return False
 
 
@@ -656,7 +669,7 @@ def _new_collection_record(
         episode_source_key = source_key(episode_url)
         episodes.append(
             {
-                "url": episode_url,
+                "url": episode.url,
                 "canonical_url": episode_url,
                 "source_key": episode_source_key,
                 "request_key": request_key(
@@ -706,16 +719,28 @@ async def _enqueue_collection(
     collections: CollectionStore,
     settings: Settings,
     record: dict[str, Any],
+    expected_token: str | None = None,
 ) -> bool:
     for _ in range(3):
         token = uuid.uuid4().hex
         arq_job_id = f"{record['collection_key']}:{token}"
-        record.update(
+        candidate = dict(record)
+        candidate.update(
             arq_token=token,
             arq_job_id=arq_job_id,
             last_enqueued_at=iso(utcnow()),
         )
-        await collections.save(record)
+        ttl = settings.collection_job_timeout + settings.collection_ttl + 300
+        if expected_token is None:
+            await collections.save(candidate)
+        elif not await collections.requeue(
+            candidate,
+            expected_token,
+            ttl,
+            store.lock_key(f"collection:{record['collection_key']}"),
+        ):
+            return False
+        record.update(candidate)
         try:
             result = await arq.enqueue_job(
                 "process_collection",
@@ -730,6 +755,8 @@ async def _enqueue_collection(
         if result is not None:
             return True
         await store.clear_arq_job(arq_job_id)
+        if expected_token is not None:
+            expected_token = token
     return False
 
 
@@ -875,13 +902,17 @@ async def _handle_collection(
                 )
                 age = (utcnow() - last_enqueued).total_seconds() if last_enqueued else 10**9
                 if age >= settings.queued_reenqueue_seconds:
-                    await _enqueue_collection(
+                    old_token = str(collection.get("arq_token") or "")
+                    old_arq_id = str(collection.get("arq_job_id") or key)
+                    if old_token and await _enqueue_collection(
                         request.app.state.arq,
                         store,
                         collections,
                         settings,
                         collection,
-                    )
+                        expected_token=old_token,
+                    ):
+                        await store.clear_arq_job(old_arq_id)
             return JSONResponse(
                 status_code=202,
                 content=await _collection_status_payload(store, settings, collection),
@@ -1156,7 +1187,7 @@ def create_app(
             source_path = Path(str(source.get("source_path") or ""))
             expires = parse_dt(str(source.get("expires_at") or ""))
             if not source_path.is_file() or expires is None or expires <= utcnow():
-                await store.delete_source(key, force=True)
+                await store.delete_source(key)
                 source = None
             else:
                 await store.mark_source_access(key)
@@ -1278,14 +1309,15 @@ def create_app(
                 age = (utcnow() - last_enqueued).total_seconds() if last_enqueued else 10**9
                 if age >= app_settings.queued_reenqueue_seconds:
                     old_arq_id = str(existing.get("arq_job_id") or job_key)
-                    await store.clear_arq_job(old_arq_id)
-                    if not await _enqueue_request_job(
+                    old_token = str(existing.get("arq_token") or "")
+                    if old_token and await _enqueue_request_job(
                         request.app.state.arq,
                         store,
                         existing,
                         job_key,
+                        expected_token=old_token,
                     ):
-                        LOGGER.error("failed to re-enqueue queued job %s", job_key)
+                        await store.clear_arq_job(old_arq_id)
             return await _accepted_response(store, app_settings, existing)
 
         job = _new_job_record(
@@ -1297,6 +1329,7 @@ def create_app(
             canonical_url,
             job_key,
             key,
+            network_url=str(payload.url),
         )
         created = await store.create_job_nx(job)
         if not created:

@@ -398,7 +398,7 @@ media_metadata
 | `GET` | `/ui/config` | нет | defaults, quality levels, форматы |
 | `GET` | `/downloads/{token}` | нет | скачивание готового job-файла по capability-токену |
 
-`respond_json=true` меняет ответ `200`: вместо файла возвращается JSON с `download_url`, `filename`, `content_type` и `size`. Download-токен создаётся один на job, переиспользуется при повторных запросах, живёт `JOB_TTL` (по умолчанию 1 час), одноразовым не является и удаляется вместе с job. Ссылка содержит секрет, поэтому её не стоит публиковать.
+`respond_json=true` меняет ответ `200`: вместо файла возвращается JSON с `download_url`, `filename`, `content_type` и `size`. Download-токен создаётся один на job, переиспользуется при повторных запросах, живёт `JOB_TTL` (по умолчанию 1 час), одноразовым не является и удаляется вместе с job. Ссылка содержит секрет, поэтому её не стоит публиковать. Стандартный access log uvicorn отключён (`--no-access-log`), чтобы путь `/downloads/<token>` не попадал в логи контейнера; внешний reverse proxy также должен маскировать эти пути в логах.
 
 ## Форматы и качество
 
@@ -447,6 +447,7 @@ media_metadata
 
 - Ключ: `sha256(канонический URL)`, без формата и качества.
 - YouTube-варианты (`youtu.be`, `shorts`, `embed`, `live`, `watch?v=`) приводятся к одному URL.
+- Для ключа и source используется канонический URL, а yt-dlp получает исходный URL запроса: порядок query-параметров подписанной ссылки не меняется.
 - В кэше один MKV (лучшие video+audio) или нативный аудиофайл для аудио-платформ.
 - TTL фиксированный от завершения загрузки, по умолчанию 24 часа.
 - Лимит размера по умолчанию 5 GB; при переполнении удаляются least recently used source.
@@ -457,7 +458,7 @@ media_metadata
 
 ## Прокси
 
-`media_loader` не содержит логики обхода DPI: он просто использует прокси, если задан `PROXY_URL`. Всё остальное — задача внешнего сервиса (например, `spoofdpi` или `ciadpi`).
+`media_loader` не содержит логики обхода DPI: он просто использует прокси, если задан `PROXY_URL`. Прокси применяется к загрузке source, metadata-only probe, `scope=auto` и разрешению плейлистов/сериалов через yt-dlp, RuTube API и VK. Всё остальное — задача внешнего сервиса (например, `spoofdpi` или `ciadpi`).
 
 ```dotenv
 # пусто — напрямую
@@ -641,7 +642,7 @@ Redis хранится в отдельном named volume `media-loader_redis_da
 
 | Контейнер | Процесс |
 |---|---|
-| `api` | `uvicorn media_loader.api:app --host 0.0.0.0 --port 8000` |
+| `api` | `uvicorn media_loader.api:app --host 0.0.0.0 --port 8000 --no-access-log` |
 | `worker` | `arq media_loader.worker.WorkerSettings` |
 | `redis` | `redis-server` с AOF и volume |
 
@@ -868,6 +869,7 @@ docker compose up -d --force-recreate api worker
 | `/docs` даёт `401` | docs защищены auth; для локального просмотра `DOCS_ENABLED=true` и `AUTH_ENABLED=false` |
 | Долгий `202` после падения worker | lease истекает через `SOURCE_LOCK_TTL`, затем job перехватывается |
 | `worker_restarted` | worker был перезапущен; повторите запрос после cooldown |
+| `job_cancelled` | задача была отменена или достигла таймаута arq; source lock освобождён, повторный запрос возможен после cooldown |
 
 ## Ограничения
 

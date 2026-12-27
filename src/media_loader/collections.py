@@ -5,6 +5,7 @@ import json
 from typing import Any, cast
 
 import redis.asyncio as aioredis
+from redis.exceptions import WatchError
 
 from media_loader.config import Settings
 from media_loader.schemas import MAX_FORMAT
@@ -103,6 +104,39 @@ class CollectionStore:
             ex=self._default_ttl("queued"),
         )
         return bool(created)
+
+    async def requeue(
+        self,
+        record: dict[str, Any],
+        expected_token: str,
+        ttl: int,
+        execution_lock_key: str,
+    ) -> bool:
+        key = self._key(str(record["collection_key"]))
+        payload = json.dumps(record, ensure_ascii=False)
+        for _ in range(3):
+            try:
+                async with self.redis.pipeline(transaction=True) as pipeline:
+                    pipe: Any = pipeline
+                    await pipe.watch(key, execution_lock_key)
+                    raw = await pipe.get(key)
+                    locked = await pipe.exists(execution_lock_key)
+                    current = json.loads(raw) if raw else None
+                    if (
+                        locked
+                        or not current
+                        or current.get("status") != "queued"
+                        or current.get("arq_token") != expected_token
+                    ):
+                        await pipe.unwatch()
+                        return False
+                    pipe.multi()
+                    pipe.set(key, payload, ex=max(60, int(ttl)))
+                    await pipe.execute()
+                    return True
+            except WatchError:
+                continue
+        return False
 
     async def delete(self, key: str) -> None:
         await self.redis.delete(self._key(key))

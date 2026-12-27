@@ -81,3 +81,10 @@ def test_proxy_and_human_size() -> None:
     assert proxy_host_port("https://proxy.example") == ("proxy.example", 443)
     assert human_size(0).startswith("0.0")
     assert human_size(1024**3).startswith("1.0")
+
+
+def test_safe_filename_limits_utf8_bytes() -> None:
+    name = safe_filename("я" * 180, "fallback", ".mp4")
+    assert len(name.encode("utf-8")) <= 180
+    assert name.endswith(".mp4")
+    assert "я" in name

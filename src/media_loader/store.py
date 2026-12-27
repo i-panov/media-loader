@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from arq import constants as arq_constants
+from redis.exceptions import WatchError
 
 from media_loader.config import Settings
 from media_loader.utils import iso, parse_dt, utcnow
@@ -25,20 +26,6 @@ JOB_PROGRESS_PREFIX = "ml:job:progress:"
 DOWNLOAD_PREFIX = "ml:download:"
 DOWNLOAD_JOB_PREFIX = "ml:download-job:"
 LOCK_PREFIX = "ml:lock:"
-
-_RELEASE_LOCK_LUA = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
-    return redis.call('del', KEYS[1])
-end
-return 0
-"""
-
-_RENEW_LOCK_LUA = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
-    return redis.call('expire', KEYS[1], ARGV[2])
-end
-return 0
-"""
 
 
 def _source_key(key: str) -> str:
@@ -135,23 +122,43 @@ class Store:
         if value <= 0:
             await self.redis.delete(active_key)
 
+    async def _directory_size(self, path: Path) -> int:
+        def measure() -> int:
+            total = 0
+            if path.exists():
+                for item in path.rglob("*"):
+                    if item.is_file():
+                        try:
+                            total += item.stat().st_size
+                        except FileNotFoundError:
+                            continue
+            return total
+
+        return await asyncio.to_thread(measure)
+
+    async def _subtract_source_size(self, size: int) -> None:
+        if size <= 0:
+            return
+        remaining = await self.redis.decrby(SOURCE_SIZE_KEY, size)
+        if remaining < 0:
+            await self.redis.set(SOURCE_SIZE_KEY, 0)
+
     async def delete_source(self, key: str, force: bool = False) -> bool:
         if not force and await self.get_active(key) > 0:
             return False
         record = await self.get_source(key)
-        size = int(record.get("source_size") or 0) if record else 0
-        await asyncio.to_thread(shutil.rmtree, self.source_dir(key), True)
+        directory = self.source_dir(key)
+        size = (
+            int(record.get("source_size") or 0) if record else await self._directory_size(directory)
+        )
+        await asyncio.to_thread(shutil.rmtree, directory, True)
         await self.redis.delete(
             _source_key(key),
             source_progress_key(key),
-            _active_key(key),
         )
         await self.redis.zrem(SOURCE_TTL_ZSET, key)
         await self.redis.zrem(SOURCE_LRU_ZSET, key)
-        if size:
-            remaining = await self.redis.decrby(SOURCE_SIZE_KEY, size)
-            if remaining < 0:
-                await self.redis.set(SOURCE_SIZE_KEY, 0)
+        await self._subtract_source_size(size)
         return True
 
     async def cleanup_sources(self) -> dict[str, int]:
@@ -187,9 +194,11 @@ class Store:
                 if not path.is_dir():
                     continue
                 if not await self.redis.exists(_source_key(path.name)):
+                    size = await self._directory_size(path)
                     await asyncio.to_thread(shutil.rmtree, path, True)
                     await self.redis.zrem(SOURCE_TTL_ZSET, path.name)
                     await self.redis.zrem(SOURCE_LRU_ZSET, path.name)
+                    await self._subtract_source_size(size)
                     orphaned += 1
         return {
             "removed": removed,
@@ -358,21 +367,79 @@ class Store:
         return token if acquired else None
 
     async def release_lock(self, name: str, token: str) -> None:
-        await self.redis.eval(_RELEASE_LOCK_LUA, 1, self.lock_key(name), token)
+        key = self.lock_key(name)
+        for _ in range(3):
+            try:
+                async with self.redis.pipeline(transaction=True) as pipe:
+                    await pipe.watch(key)
+                    if await pipe.get(key) != token:
+                        await pipe.unwatch()
+                        return
+                    pipe.multi()
+                    pipe.delete(key)
+                    await pipe.execute()
+                    return
+            except WatchError:
+                continue
 
     async def renew_lock(self, name: str, token: str, ttl: int) -> bool:
-        renewed = await self.redis.eval(
-            _RENEW_LOCK_LUA,
-            1,
-            self.lock_key(name),
-            token,
-            ttl,
-        )
-        return bool(renewed)
+        key = self.lock_key(name)
+        for _ in range(3):
+            try:
+                async with self.redis.pipeline(transaction=True) as pipe:
+                    await pipe.watch(key)
+                    if await pipe.get(key) != token:
+                        await pipe.unwatch()
+                        return False
+                    pipe.multi()
+                    pipe.expire(key, ttl)
+                    await pipe.execute()
+                    return True
+            except WatchError:
+                continue
+        return False
+
+    async def requeue_job(
+        self,
+        record: dict[str, Any],
+        expected_token: str,
+        ttl: int,
+    ) -> bool:
+        request_key = str(record["request_key"])
+        key = _job_key(request_key)
+        execution_lock = self.lock_key(f"job:{request_key}")
+        payload = json.dumps(record, ensure_ascii=False)
+        for _ in range(3):
+            try:
+                async with self.redis.pipeline(transaction=True) as pipe:
+                    await pipe.watch(key, execution_lock)
+                    raw = await pipe.get(key)
+                    locked = await pipe.exists(execution_lock)
+                    current = json.loads(raw) if raw else None
+                    if (
+                        locked
+                        or not current
+                        or current.get("status") != "queued"
+                        or current.get("arq_token") != expected_token
+                    ):
+                        await pipe.unwatch()
+                        return False
+                    pipe.multi()
+                    pipe.set(key, payload, ex=max(60, int(ttl)))
+                    await pipe.execute()
+                    return True
+            except WatchError:
+                continue
+        return False
 
     async def owns_lock(self, name: str, token: str) -> bool:
         stored = await self.redis.get(self.lock_key(name))
         return bool(stored == token)
+
+    async def clear_execution_locks(self) -> None:
+        for prefix in (f"{LOCK_PREFIX}job:", f"{LOCK_PREFIX}collection:"):
+            async for raw_key in self.redis.scan_iter(match=f"{prefix}*", count=100):
+                await self.redis.delete(str(raw_key))
 
     async def clear_arq_job(self, job_id: str) -> None:
         await self.redis.delete(
@@ -409,7 +476,7 @@ class Store:
             await self.save_job(record)
             await self.clear_arq_job(str(record.get("arq_job_id") or request_key))
             await asyncio.to_thread(shutil.rmtree, self.job_dir(request_key), True)
-            if record.get("source_key"):
+            if record.get("source_key") and record.get("source_active"):
                 await self.decr_active(str(record["source_key"]))
             recovered += 1
         return recovered

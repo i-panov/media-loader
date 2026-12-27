@@ -155,7 +155,10 @@ def detect_series_scope(url: str, settings: Settings) -> str:
             return "season"
         video_match = _VK_VIDEO_RE.match(canonical_url)
         if video_match:
-            with httpx.Client(timeout=settings.series_timeout) as client:
+            with httpx.Client(
+                timeout=settings.series_timeout,
+                proxy=settings.proxy_url or None,
+            ) as client:
                 title = _vk_video_title(
                     client,
                     video_match.group("owner"),
@@ -175,6 +178,7 @@ def detect_series_scope(url: str, settings: Settings) -> str:
                 timeout=settings.series_timeout,
                 follow_redirects=True,
                 headers=_RUTUBE_HEADERS,
+                proxy=settings.proxy_url or None,
             ) as client:
                 video = _get_json(client, f"{_RUTUBE_API}/video/{video_id}/?format=json")
             if _int_or_none(video.get("tv_show_id")) is not None:
@@ -195,6 +199,7 @@ def _resolve_rutube_video(url: str, scope: str, settings: Settings) -> Collectio
         timeout=settings.series_timeout,
         follow_redirects=True,
         headers=_RUTUBE_HEADERS,
+        proxy=settings.proxy_url or None,
     ) as client:
         video = _get_json(client, f"{_RUTUBE_API}/video/{video_id}/?format=json")
         tv_id = _int_or_none(video.get("tv_show_id"))
@@ -247,6 +252,7 @@ def _resolve_rutube_tv(
         timeout=settings.series_timeout,
         follow_redirects=True,
         headers=_RUTUBE_HEADERS,
+        proxy=settings.proxy_url or None,
     ) as client:
         meta = _get_json(client, f"{_RUTUBE_API}/metainfo/tv/{tv_id}/?format=json")
         title = str(meta.get("name") or f"RuTube {tv_id}")
@@ -703,7 +709,10 @@ def _resolve_vk_playlist(
     if season is not None and scope == "season":
         section = f"{section}_season_{season}"
     items: list[EpisodeRef] = []
-    with httpx.Client(timeout=settings.series_timeout) as client:
+    with httpx.Client(
+        timeout=settings.series_timeout,
+        proxy=settings.proxy_url or None,
+    ) as client:
         offset = 0
         for _ in range(50):
             payload = _vk_payload(
@@ -818,7 +827,10 @@ def _resolve_vk_video(
     scope: str,
     settings: Settings,
 ) -> CollectionSpec:
-    with httpx.Client(timeout=settings.series_timeout) as client:
+    with httpx.Client(
+        timeout=settings.series_timeout,
+        proxy=settings.proxy_url or None,
+    ) as client:
         title = _vk_video_title(client, owner, video_id)
         parsed = _parse_vk_episode_title(title)
         if parsed is None:
@@ -882,6 +894,8 @@ def _resolve_generic(url: str, scope: str, settings: Settings) -> CollectionSpec
     }
     if settings.ytdlp_cookies_file.is_file():
         options["cookiefile"] = str(settings.ytdlp_cookies_file)
+    if settings.proxy_url:
+        options["proxy"] = settings.proxy_url
     try:
         with YoutubeDL(cast(Any, options)) as ydl:
             info = ydl.extract_info(url, download=False)

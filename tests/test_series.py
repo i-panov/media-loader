@@ -562,3 +562,67 @@ def test_vk_community_fallback_collects_episodes(
     assert spec.season == 1
     assert _keys(spec) == [(1, 1), (1, 2), (1, 3)]
     assert spec.episodes[1].url == "https://vkvideo.ru/video-1_102"
+
+
+def test_generic_resolver_uses_proxy_in_options(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings.proxy_url = "socks5h://proxy.example:1080"
+    captured: dict[str, Any] = {}
+
+    class FakeYdl:
+        def __init__(self, options: dict[str, Any]) -> None:
+            captured.update(options)
+
+        def __enter__(self) -> FakeYdl:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            return {
+                "_type": "playlist",
+                "id": "show",
+                "title": "Show",
+                "entries": [
+                    {
+                        "url": "https://example.com/1",
+                        "season_number": 1,
+                        "episode_number": 1,
+                    }
+                ],
+            }
+
+    monkeypatch.setattr(series, "YoutubeDL", FakeYdl)
+    series.resolve_collection("https://example.com/show", "season", settings)
+    assert captured["proxy"] == settings.proxy_url
+
+
+def test_vk_detection_uses_proxy_for_httpx(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings.proxy_url = "socks5h://proxy.example:1080"
+    captured: list[dict[str, Any]] = []
+
+    class Client:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.append(kwargs)
+
+        def __enter__(self) -> Client:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    monkeypatch.setattr("media_loader.series.httpx.Client", Client)
+    monkeypatch.setattr(
+        series,
+        "_vk_video_title",
+        lambda *args: "Show сезон 1 серия 2",
+    )
+    scope = series.detect_series_scope("https://vk.com/video123_456", settings)
+    assert scope == "season"
+    assert captured[0]["proxy"] == settings.proxy_url

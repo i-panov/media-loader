@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
@@ -50,6 +51,12 @@ class ProgressReporter:
     def job(self, request_key: str, **data: Any) -> None:
         force = bool(data.pop("_force", False))
         self._write(job_progress_key(request_key), data, force=force)
+
+    async def job_async(self, request_key: str, **data: Any) -> None:
+        await asyncio.to_thread(self.job, request_key, **data)
+
+    async def clear_source_async(self, source_key: str) -> None:
+        await asyncio.to_thread(self.clear_source, source_key)
 
     def clear_source(self, source_key: str) -> None:
         self.client.delete(source_progress_key(source_key))

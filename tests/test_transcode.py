@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
+import fakeredis
+import pytest
+
 from media_loader.config import Settings
-from media_loader.transcode import MediaInfo, build_output_plan
+from media_loader.progress import ProgressReporter
+from media_loader.transcode import MediaInfo, build_output_plan, probe_media, run_ffmpeg
 
 
 def _info(
@@ -385,3 +390,69 @@ def test_run_ffmpeg_progress(settings: Settings, tmp_path: Path) -> None:
     assert values["stage"] == "finalizing"
     assert float(values["percent"]) == 100.0
     reporter.close()
+
+
+async def test_run_ffmpeg_progress_does_not_block_event_loop(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import time
+
+    reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
+
+    def slow_job(*args: object, **kwargs: object) -> None:
+        time.sleep(0.25)
+
+    monkeypatch.setattr(reporter, "job", slow_job)
+    command = [
+        sys.executable,
+        "-c",
+        "import time; time.sleep(0.4)",
+    ]
+    task = asyncio.create_task(run_ffmpeg(command, 1.0, reporter, "request-key"))
+    started = time.monotonic()
+    await asyncio.sleep(0.05)
+    elapsed = time.monotonic() - started
+    await task
+    reporter.close()
+    assert elapsed < 0.15
+
+
+async def test_probe_media_ignores_attached_cover_art(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import json
+
+    payload = {
+        "streams": [
+            {
+                "codec_type": "video",
+                "codec_name": "mjpeg",
+                "width": 600,
+                "height": 600,
+                "disposition": {"attached_pic": 1},
+            },
+            {"codec_type": "audio", "codec_name": "aac"},
+        ],
+        "format": {"duration": "12.5", "format_name": "mov,mp4"},
+    }
+
+    class Process:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return json.dumps(payload).encode(), b""
+
+    async def fake_exec(*args: object, **kwargs: object) -> Process:
+        return Process()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    media = await probe_media(tmp_path / "audio.m4a", settings)
+    assert media.has_video is False
+    assert media.width is None
+    assert media.height is None
+    assert media.video_codec is None
+    assert media.has_audio is True

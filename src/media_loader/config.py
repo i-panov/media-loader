@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([smhdSMHD]?)")
@@ -82,21 +82,21 @@ class Settings(BaseSettings):
     data_dir: Path = Path("/data")
 
     cache_ttl: int = 24 * 3600
-    cache_max_size: int = 5 * 1024**3
+    cache_max_size: int = Field(default=5 * 1024**3, gt=0)
     cache_cleanup_interval: int = 300
-    min_free_disk: int = 1024**3
+    min_free_disk: int = Field(default=1024**3, ge=0)
 
     job_ttl: int = 3600
     job_timeout: int = 12 * 3600
     collection_ttl: int = 7 * 24 * 3600
     collection_job_timeout: int = 24 * 3600
-    max_collection_episodes: int = 0
+    max_collection_episodes: int = Field(default=0, ge=0)
     series_timeout: int = 15
     series_cache_ttl: int = 3600
-    source_lock_ttl: int = 120
+    source_lock_ttl: int = Field(default=120, gt=0)
     queued_reenqueue_seconds: int = 10
-    max_concurrent_jobs: int = 2
-    max_concurrent_transcodes: int = 1
+    max_concurrent_jobs: int = Field(default=2, gt=0)
+    max_concurrent_transcodes: int = Field(default=1, gt=0)
     failed_retry_seconds: int = 60
     failed_record_ttl: int = 300
     retry_after_seconds: int = 5
@@ -110,7 +110,7 @@ class Settings(BaseSettings):
     default_audio_format: str = "mp3"
     quality_levels: str = "240p,360p,480p,720p,1080p,1440p,2160p"
 
-    video_crf: int = 18
+    video_crf: int = Field(default=18, ge=0, le=51)
     video_preset: str = "medium"
     audio_aac_bitrate: str = "256k"
     audio_mp3_bitrate: str = "320k"
@@ -150,6 +150,16 @@ class Settings(BaseSettings):
     @classmethod
     def _parse_size_field(cls, value: object) -> int:
         return parse_size(value)
+
+    @field_validator("quality_levels")
+    @classmethod
+    def _validate_quality_levels(cls, value: str) -> str:
+        levels = [item.strip().lower() for item in value.split(",") if item.strip()]
+        if not levels or any(
+            not re.fullmatch(r"\d+p", level) or int(level[:-1]) <= 0 for level in levels
+        ):
+            raise ValueError("quality_levels must be a comma-separated list like 360p,720p")
+        return value
 
     @field_validator("server_timezone")
     @classmethod
