@@ -13,11 +13,16 @@ import redis.asyncio as aioredis
 
 import media_loader.worker as worker
 from media_loader.config import Settings
-from media_loader.errors import DiskFullError, DownloadFailedError, LeaseLostError
+from media_loader.errors import (
+    DiskFullError,
+    DownloadFailedError,
+    JobCancelledError,
+    LeaseLostError,
+)
 from media_loader.metadata_db import MetadataDatabase
 from media_loader.progress import ProgressReporter
 from media_loader.store import Store
-from media_loader.transcode import MediaInfo
+from media_loader.transcode import MediaInfo, run_ffmpeg
 from media_loader.utils import iso, utcnow
 from media_loader.ytdlp import DownloadResult, MediaMetadata
 
@@ -109,6 +114,13 @@ def _source_record(path: Path, key: str = "source1") -> dict[str, Any]:
         "attempts": 1,
         "error": None,
     }
+
+
+async def test_run_ffmpeg_precheck_cancellation() -> None:
+    cancel_event = threading.Event()
+    cancel_event.set()
+    with pytest.raises(JobCancelledError):
+        await run_ffmpeg(["ffmpeg"], None, cancel_event=cancel_event)
 
 
 def test_helpers(tmp_path: Path) -> None:
@@ -337,15 +349,28 @@ async def test_store_source_success(
     db = MetadataDatabase(settings.metadata_db_path)
     reporter = ProgressReporter(settings, client=fakeredis.FakeRedis(decode_responses=True))
 
+    snapshots: list[tuple[str | None, str | None]] = []
+
     async def fake_fallback(
         job: dict[str, Any],
         source_key: str,
         canonical_url: str,
         temp_dir: Path,
         *args: Any,
+        on_metadata: Any = None,
         **kwargs: Any,
     ) -> worker.AttemptResult:
-        del job, source_key, canonical_url, args, kwargs
+        del source_key, canonical_url, args, kwargs
+        assert on_metadata is not None
+        await asyncio.to_thread(on_metadata, _metadata("Early title"))
+        stored_job = await store.get_job(str(job["request_key"]))
+        stored_source = await store.get_source("source1")
+        snapshots.append(
+            (
+                stored_job.get("title") if stored_job else None,
+                stored_source.get("title") if stored_source else None,
+            )
+        )
         path = temp_dir / "download.mkv"
         path.write_bytes(b"source")
         return worker.AttemptResult(_result(path), via_proxy=True)
@@ -385,6 +410,7 @@ async def test_store_source_success(
         "token",
         threading.Event(),
     )
+    assert snapshots == [("Early title", "Early title")]
     assert record["status"] == "ready"
     assert Path(record["source_path"]).is_file()
     assert record["via_proxy"] is True
@@ -628,8 +654,13 @@ async def test_store_source_remux_and_audio(
         path.write_bytes(b"video")
         return worker.AttemptResult(_result(path), via_proxy=False)
 
-    async def fake_remux(source: Path, destination: Path, settings: Settings) -> None:
-        del source, settings
+    async def fake_remux(
+        source: Path,
+        destination: Path,
+        settings: Settings,
+        cancel_event: object | None = None,
+    ) -> None:
+        del source, settings, cancel_event
         destination.write_bytes(b"remuxed")
 
     async def fake_probe(path: Path, settings: Settings) -> MediaInfo:

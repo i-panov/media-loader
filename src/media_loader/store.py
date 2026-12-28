@@ -23,6 +23,7 @@ SOURCE_ACTIVE_PREFIX = "ml:source:active:"
 SOURCE_PROGRESS_PREFIX = "ml:source:progress:"
 JOB_PREFIX = "ml:job:"
 JOB_PROGRESS_PREFIX = "ml:job:progress:"
+CANCEL_PREFIX = "ml:cancel:"
 DOWNLOAD_PREFIX = "ml:download:"
 DOWNLOAD_JOB_PREFIX = "ml:download-job:"
 LOCK_PREFIX = "ml:lock:"
@@ -61,6 +62,18 @@ class Store:
 
     def lock_key(self, name: str) -> str:
         return f"{LOCK_PREFIX}{name}"
+
+    def cancel_key(self, name: str) -> str:
+        return f"{CANCEL_PREFIX}{name}"
+
+    async def request_cancel(self, name: str, ttl: int) -> None:
+        await self.redis.set(self.cancel_key(name), "1", ex=max(60, int(ttl)))
+
+    async def is_cancel_requested(self, name: str) -> bool:
+        return bool(await self.redis.exists(self.cancel_key(name)))
+
+    async def clear_cancel(self, name: str) -> None:
+        await self.redis.delete(self.cancel_key(name))
 
     def source_lock_name(self, source_key: str) -> str:
         return f"source:{source_key}"
@@ -298,7 +311,7 @@ class Store:
 
     async def delete_job(self, key: str) -> None:
         record = await self.get_job(key)
-        await self.redis.delete(_job_key(key), job_progress_key(key))
+        await self.redis.delete(_job_key(key), job_progress_key(key), self.cancel_key(key))
         await asyncio.to_thread(shutil.rmtree, self.job_dir(key), True)
         if record:
             await self.clear_arq_job(str(record.get("arq_job_id") or key))

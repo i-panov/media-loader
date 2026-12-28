@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import shutil
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -323,9 +324,22 @@ VIDEO_FORMAT_SELECTOR = (
 )
 
 
-def _format_selector(info: dict[str, Any]) -> tuple[str, bool]:
+def _format_selector(info: dict[str, Any], max_height: int = 0) -> tuple[str, bool]:
     formats = info.get("formats") or []
     if _has_video_formats(info):
+        if max_height > 0:
+            height = f"[height<=?{max_height}]"
+            return (
+                "bv*[protocol^=http][format_note!*=Premium]"
+                f"{height}+ba[protocol^=http]"
+                "/b[protocol^=http][format_note!*=Premium]"
+                f"{height}"
+                "/bv*[protocol^=http]"
+                f"{height}+ba[protocol^=http]"
+                "/b[protocol^=http]"
+                f"{height}"
+                f"/bv*{height}+ba/b{height}"
+            ), True
         return VIDEO_FORMAT_SELECTOR, True
     if formats:
         return "bestaudio/best", False
@@ -453,6 +467,7 @@ def download_source(
     fast_fail: bool = False,
     cancel_event: threading.Event | None = None,
     player_client: str | None = None,
+    on_metadata: Callable[[MediaMetadata], None] | None = None,
 ) -> DownloadResult:
     if cancel_event is not None and cancel_event.is_set():
         raise LeaseLostError
@@ -466,10 +481,12 @@ def download_source(
     )
     if cancel_event is not None and cancel_event.is_set():
         raise LeaseLostError
+    if on_metadata is not None:
+        on_metadata(metadata)
     logger = _YtDlpLogger()
     base = _base_options(settings, proxy, logger, fast_fail, player_client)
 
-    format_selector, merge_to_mkv = _format_selector(info)
+    format_selector, merge_to_mkv = _format_selector(info, settings.max_source_height)
     tracker = DownloadProgressTracker(reporter, source_key, cancel_event)
     download_opts = dict(base)
     download_opts.update(

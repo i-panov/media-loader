@@ -10,6 +10,8 @@ from media_loader.config import Settings
 from media_loader.errors import UnsupportedMediaError
 from media_loader.series import EpisodeRef, spec_from_dict, spec_to_dict
 
+_REAL_RESOLVE_REDIRECT_URL = series._resolve_redirect_url
+
 
 class _Response:
     def __init__(self, payload: Any, status_code: int = 200) -> None:
@@ -63,6 +65,12 @@ def _episode(
         "episode": episode,
         "duration": 1200,
     }
+
+
+@pytest.fixture(autouse=True)
+def _no_redirect_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests offline unless a test explicitly enables redirect resolution."""
+    monkeypatch.setattr(series, "_resolve_redirect_url", lambda url, _settings: url)
 
 
 @pytest.fixture
@@ -151,6 +159,81 @@ def test_rutube_season_resolution(
     assert spec.title == "Универ | PREMIER"
     assert spec.season == 1
     assert [(episode.season, episode.episode) for episode in spec.episodes] == [(1, 1), (1, 2)]
+
+
+def test_short_link_redirects_to_rutube_series(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    rutube_pages: dict[str, Any],
+) -> None:
+    target = "https://rutube.ru/video/" + "e" * 32 + "/"
+    monkeypatch.setattr(series, "_resolve_redirect_url", lambda url, _settings: target)
+    monkeypatch.setattr(series.httpx, "Client", lambda **kwargs: _FakeClient(rutube_pages))  # type: ignore[attr-defined]
+    spec = series.resolve_collection(
+        "https://short.example/abc/?r=a",
+        "season",
+        settings,
+    )
+    assert spec.series_id == "rutube:891161"
+    assert _keys(spec) == [(1, 1), (1, 2)]
+
+
+def test_short_link_auto_detects_rutube_series(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = "https://rutube.ru/video/" + "e" * 32 + "/"
+    monkeypatch.setattr(series, "_resolve_redirect_url", lambda url, _settings: target)
+    monkeypatch.setattr(
+        series.httpx,  # type: ignore[attr-defined]
+        "Client",
+        lambda **kwargs: _FakeClient(
+            {"/api/video/": {"tv_show_id": 891161, "title": "Show 1 сезон 1 серия"}}
+        ),
+    )
+    assert series.detect_series_scope("https://short.example/abc/", settings) == "season"
+
+
+def test_redirect_resolution_only_accepts_supported_hosts(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(series, "_resolve_redirect_url", _REAL_RESOLVE_REDIRECT_URL)
+
+    class _StreamResponse:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        def __enter__(self) -> _StreamResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class _RedirectClient:
+        final_url: str = ""
+
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        def __enter__(self) -> _RedirectClient:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def stream(self, method: str, url: str) -> _StreamResponse:
+            del method, url
+            return _StreamResponse(self.final_url)
+
+    monkeypatch.setattr(series.httpx, "Client", _RedirectClient)  # type: ignore[attr-defined]
+    expected = "https://rutube.ru/video/" + "e" * 32 + "/"
+    _RedirectClient.final_url = expected
+    assert series._resolve_redirect_url("https://short.example/abc", settings) == expected
+    _RedirectClient.final_url = "https://other.example/page"
+    assert series._resolve_redirect_url("https://short.example/abc", settings) == (
+        "https://short.example/abc"
+    )
 
 
 def test_rutube_series_resolution_uses_all_seasons(

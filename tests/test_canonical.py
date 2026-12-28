@@ -28,6 +28,15 @@ def test_generic_url_normalization() -> None:
     assert first == "https://example.com/video?a=1&b=2"
 
 
+def test_vk_playback_timestamp_is_stripped() -> None:
+    base = "https://vkvideo.ru/video-66244865_456242374"
+    assert canonicalize_url(f"{base}?t=2m31s") == base
+    assert canonicalize_url("https://vk.com/video-1_2?t=10&list=abc") == (
+        "https://vk.com/video-1_2?list=abc"
+    )
+    assert canonicalize_url("https://example.com/video?t=10") == ("https://example.com/video?t=10")
+
+
 def test_request_key_depends_on_format_and_quality() -> None:
     base = canonicalize_url("https://example.com/video")
     assert request_key(base, "video", "mp4", None) != request_key(base, "video", "mkv", None)

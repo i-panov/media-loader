@@ -101,8 +101,50 @@ def spec_from_dict(data: dict[str, Any]) -> CollectionSpec:
     )
 
 
+def _is_supported_host(host: str) -> bool:
+    return host in _VK_HOSTS or host in _RUTUBE_HOSTS
+
+
+def _resolve_redirect_url(url: str, settings: Settings) -> str:
+    """Follow short-link redirects and return a supported-platform URL when found."""
+    try:
+        with (
+            httpx.Client(
+                timeout=settings.series_timeout,
+                follow_redirects=True,
+                headers=_RUTUBE_HEADERS,
+                proxy=settings.proxy_url or None,
+            ) as client,
+            client.stream("GET", url) as response,
+        ):
+            final_url = str(response.url)
+    except (httpx.HTTPError, ValueError):
+        return url
+    if final_url == url:
+        return url
+    final_host = (urlsplit(final_url).hostname or "").lower()
+    if not _is_supported_host(final_host):
+        return url
+    return final_url
+
+
+def _resolve_platform_url(canonical_url: str, settings: Settings) -> str:
+    host = (urlsplit(canonical_url).hostname or "").lower()
+    if _is_supported_host(host):
+        return canonical_url
+    resolved = _resolve_redirect_url(canonical_url, settings)
+    if resolved == canonical_url:
+        return canonical_url
+    try:
+        canonical = canonicalize_url(resolved)
+    except ValueError:
+        return canonical_url
+    host = (urlsplit(canonical).hostname or "").lower()
+    return canonical if _is_supported_host(host) else canonical_url
+
+
 def resolve_collection(url: str, scope: str, settings: Settings) -> CollectionSpec:
-    canonical_url = canonicalize_url(url)
+    canonical_url = _resolve_platform_url(canonicalize_url(url), settings)
     host = (urlsplit(canonical_url).hostname or "").lower()
     if host in _VK_HOSTS:
         playlist_match = _VK_PLAYLIST_RE.match(canonical_url)
@@ -147,7 +189,7 @@ def detect_series_scope(url: str, settings: Settings) -> str:
 
     This is a cheap check used by scope=auto; it does not enumerate episodes.
     """
-    canonical_url = canonicalize_url(url)
+    canonical_url = _resolve_platform_url(canonicalize_url(url), settings)
     host = (urlsplit(canonical_url).hostname or "").lower()
 
     if host in _VK_HOSTS:

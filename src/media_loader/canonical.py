@@ -13,6 +13,8 @@ _TRACKING_PARAMS = {
     "mc_eid",
     "igshid",
 }
+_VK_HOSTS = {"vk.com", "www.vk.com", "m.vk.com", "vkvideo.ru", "www.vkvideo.ru"}
+_VK_PLAYBACK_PARAMS = {"t"}
 _YOUTUBE_HOSTS = {
     "youtu.be",
     "youtube.com",
@@ -73,6 +75,10 @@ def canonicalize_url(raw: str) -> str:
         netloc = f"[{host}]" + (f":{port}" if port else "")
 
     filtered = [(key, value) for key, value in query_pairs if not _is_tracking(key)]
+    if host in _VK_HOSTS:
+        filtered = [
+            (key, value) for key, value in filtered if key.lower() not in _VK_PLAYBACK_PARAMS
+        ]
     filtered.sort(key=lambda item: (item[0], item[1]))
     query = urlencode(filtered, doseq=True)
     path = parsed.path or "/"

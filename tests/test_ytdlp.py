@@ -130,6 +130,12 @@ def test_describe_audio_only_and_direct_video() -> None:
     assert describe_media(direct).has_video is True
 
 
+def test_format_selector_max_height() -> None:
+    selector, merge = _format_selector(_info(), 1080)
+    assert merge is True
+    assert "[height<=?1080]" in selector
+
+
 def test_format_selector() -> None:
     selector, merge = _format_selector(_info())
     assert merge is True
@@ -193,6 +199,41 @@ def test_result_file_uses_ytdlp_filepath(tmp_path: Path) -> None:
     hidden = tmp_path / "._1._1 [-238771780_456251274].mkv"
     hidden.write_bytes(b"video")
     assert _result_file({"filepath": str(hidden)}) == hidden
+
+
+def test_download_source_reports_metadata_before_download(
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, Any]] = []
+
+    class RecordingYoutubeDL(FakeYoutubeDL):
+        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            events.append(("extract", download))
+            return super().extract_info(url, download)
+
+    monkeypatch.setattr(ytdlp, "YoutubeDL", RecordingYoutubeDL)
+    FakeYoutubeDL.info = _info()
+    FakeYoutubeDL.downloaded_file = "video.mp4"
+    FakeYoutubeDL.raise_on_extract = None
+    redis = fakeredis.FakeRedis(decode_responses=True)
+    reporter = ProgressReporter(settings, client=redis)
+    download_source(
+        "https://example.com/video",
+        tmp_path,
+        None,
+        settings,
+        reporter,
+        "source1",
+        on_metadata=lambda meta: events.append(("metadata", meta.title)),
+    )
+    assert events == [
+        ("extract", False),
+        ("metadata", "Test video"),
+        ("extract", True),
+    ]
+    reporter.close()
 
 
 def test_probe_and_download_with_fake_ytdlp(

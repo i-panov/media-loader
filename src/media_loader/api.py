@@ -562,6 +562,7 @@ async def _collection_manifest(
     payload: dict[str, Any] = {
         "status": status,
         "collection": True,
+        "collection_key": collection.get("collection_key"),
         "scope": collection.get("scope"),
         "series": _collection_series(collection),
         "season": collection.get("season"),
@@ -599,6 +600,27 @@ async def _collection_status_payload(
     total = len(entries)
     ready = int(collection.get("episodes_ready") or 0)
     failed = int(collection.get("episodes_failed") or 0)
+    ready_episodes: list[dict[str, Any]] = []
+    for entry in entries:
+        request_key_value = str(entry.get("request_key") or "")
+        job = await store.get_job(request_key_value) if request_key_value else None
+        status = str((job or {}).get("status") or entry.get("status") or "queued")
+        item: dict[str, Any] = {
+            "season": entry.get("season"),
+            "episode": entry.get("episode"),
+            "title": (job or {}).get("title") or entry.get("title") or "",
+            "status": status,
+        }
+        if status == "ready" and job is not None and _job_output_path(job, store) is not None:
+            item.update(
+                filename=job.get("output_filename"),
+                size=job.get("size"),
+                duration=job.get("duration"),
+                actual_quality=job.get("actual_quality"),
+                content_type=job.get("content_type"),
+                download_url=await _ensure_download_url(store, settings, job),
+            )
+        ready_episodes.append(item)
     current_payload: dict[str, Any] | None = None
     current = collection.get("current")
     if isinstance(current, dict) and current.get("request_key"):
@@ -627,6 +649,7 @@ async def _collection_status_payload(
         "status": collection.get("status") or "queued",
         "stage": stage,
         "collection": True,
+        "collection_key": collection.get("collection_key"),
         "scope": collection.get("scope"),
         "series": _collection_series(collection),
         "season": collection.get("season"),
@@ -634,6 +657,7 @@ async def _collection_status_payload(
         "media_type": collection.get("media_type"),
         "format": collection.get("format"),
         "quality": collection.get("quality"),
+        "episodes": ready_episodes,
         "episodes_total": total,
         "episodes_ready": ready,
         "episodes_failed": failed,
@@ -1374,6 +1398,46 @@ def create_app(
             )
 
         return await _accepted_response(store, app_settings, job)
+
+    @app.post("/videos/{request_key}/cancel")
+    async def cancel_video(request_key: str, request: Request) -> Any:
+        store: Store = request.app.state.store
+        job = await store.get_job(request_key)
+        if job is None:
+            raise HTTPException(status_code=404, detail="job not found")
+        status = str(job.get("status") or "")
+        if status in {"ready", "failed"}:
+            return JSONResponse(
+                status_code=200,
+                content={"status": status, "request_key": request_key},
+            )
+        await store.request_cancel(request_key, int(app_settings.job_timeout) + 60)
+        return JSONResponse(
+            status_code=202,
+            content={"status": "cancelling", "request_key": request_key},
+        )
+
+    @app.post("/collections/{collection_key}/cancel")
+    async def cancel_collection(collection_key: str, request: Request) -> Any:
+        store: Store = request.app.state.store
+        collections: CollectionStore = request.app.state.collections
+        collection = await collections.get(collection_key)
+        if collection is None:
+            raise HTTPException(status_code=404, detail="collection not found")
+        await store.request_cancel(
+            collection_key,
+            int(app_settings.collection_job_timeout) + 60,
+        )
+        for entry in collection.get("episodes") or []:
+            if isinstance(entry, dict) and entry.get("request_key"):
+                await store.request_cancel(
+                    str(entry["request_key"]),
+                    int(app_settings.job_timeout) + 60,
+                )
+        return JSONResponse(
+            status_code=202,
+            content={"status": "cancelling", "collection_key": collection_key},
+        )
 
     return app
 

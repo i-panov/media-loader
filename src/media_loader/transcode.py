@@ -4,11 +4,12 @@ import asyncio
 import contextlib
 import json
 import logging
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 from media_loader.config import Settings
-from media_loader.errors import DownloadFailedError, UnsupportedMediaError
+from media_loader.errors import DownloadFailedError, JobCancelledError, UnsupportedMediaError
 from media_loader.progress import ProgressReporter
 from media_loader.quality import (
     output_dimensions,
@@ -142,13 +143,35 @@ def _parse_ffmpeg_time(value: str) -> float | None:
         return None
 
 
+async def _watch_ffmpeg_cancel(
+    process: asyncio.subprocess.Process,
+    cancel_event: threading.Event,
+) -> None:
+    while not cancel_event.is_set():
+        if process.returncode is not None:
+            return
+        await asyncio.sleep(0.5)
+    if process.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=5)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+
 async def run_ffmpeg(
     command: list[str],
     duration: float | None,
     reporter: ProgressReporter | None = None,
     request_key: str | None = None,
     stage: str = "transcoding",
+    cancel_event: threading.Event | None = None,
 ) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError()
     if reporter and request_key:
         await reporter.job_async(request_key, stage=stage, percent=0, _force=True)
     process = await asyncio.create_subprocess_exec(
@@ -159,6 +182,11 @@ async def run_ffmpeg(
     assert process.stdout is not None
     assert process.stderr is not None
     stderr_task = asyncio.create_task(process.stderr.read())
+    cancel_task = (
+        asyncio.create_task(_watch_ffmpeg_cancel(process, cancel_event))
+        if cancel_event is not None
+        else None
+    )
     last_percent = 0.0
     try:
         async for raw_line in process.stdout:
@@ -184,6 +212,13 @@ async def run_ffmpeg(
             process.kill()
         await process.wait()
         raise
+    finally:
+        if cancel_task is not None:
+            cancel_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await cancel_task
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError()
     if process.returncode != 0:
         message = stderr.decode(errors="replace").strip()
         raise DownloadFailedError(f"ffmpeg failed: {message[-2000:] or 'unknown error'}")
@@ -191,7 +226,12 @@ async def run_ffmpeg(
         await reporter.job_async(request_key, stage="finalizing", percent=100.0, _force=True)
 
 
-async def remux_to_mkv(source: Path, destination: Path, settings: Settings) -> None:
+async def remux_to_mkv(
+    source: Path,
+    destination: Path,
+    settings: Settings,
+    cancel_event: threading.Event | None = None,
+) -> None:
     command = [
         settings.ffmpeg_path,
         "-y",
@@ -211,7 +251,7 @@ async def remux_to_mkv(source: Path, destination: Path, settings: Settings) -> N
         "matroska",
         str(destination),
     ]
-    await run_ffmpeg(command, duration=None)
+    await run_ffmpeg(command, duration=None, cancel_event=cancel_event)
 
 
 def _ffmpeg_prefix(settings: Settings, source: Path) -> list[str]:

@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -41,6 +42,7 @@ from media_loader.utils import (
 )
 from media_loader.ytdlp import (
     DownloadResult,
+    MediaMetadata,
     download_source,
     is_retryable_error,
     metadata_to_dict,
@@ -118,6 +120,7 @@ async def _download_source(
     store: Store,
     reporter: ProgressReporter,
     cancel_event: threading.Event,
+    on_metadata: Callable[[MediaMetadata], None] | None = None,
 ) -> AttemptResult:
     proxy = settings.proxy_url or None
     use_proxy = proxy is not None
@@ -153,6 +156,7 @@ async def _download_source(
                     fast_fail=False,
                     cancel_event=cancel_event,
                     player_client=player_client,
+                    on_metadata=on_metadata,
                 )
             )
             try:
@@ -260,6 +264,34 @@ async def _store_source(
     )
     await _save_job(store, job)
 
+    loop = asyncio.get_running_loop()
+
+    def on_metadata(meta: MediaMetadata) -> None:
+        async def save() -> None:
+            try:
+                record.update(
+                    duration=meta.duration,
+                    title=meta.title,
+                    thumbnail=meta.thumbnail,
+                    description=meta.description,
+                    available_qualities=list(meta.available_qualities),
+                    metadata_details=meta.details,
+                )
+                job.update(
+                    title=meta.title,
+                    duration=meta.duration,
+                    thumbnail=meta.thumbnail,
+                    description=meta.description,
+                    available_qualities=list(meta.available_qualities),
+                    metadata_details=meta.details,
+                )
+                await _save_job(store, job)
+                await store.save_source(record)
+            except Exception:
+                LOGGER.exception("failed to save early source metadata")
+
+        asyncio.run_coroutine_threadsafe(save(), loop).result()
+
     try:
         attempt = await _download_source(
             job,
@@ -270,6 +302,7 @@ async def _store_source(
             store,
             reporter,
             cancel_event,
+            on_metadata=on_metadata,
         )
         downloaded = await probe_media(attempt.result.path, settings)
         if downloaded.has_video:
@@ -278,7 +311,12 @@ async def _store_source(
                 if attempt.result.path != staged:
                     await asyncio.to_thread(atomic_move, attempt.result.path, staged)
             else:
-                await remux_to_mkv(attempt.result.path, staged, settings)
+                await remux_to_mkv(
+                    attempt.result.path,
+                    staged,
+                    settings,
+                    cancel_event=cancel_event,
+                )
         else:
             ext = attempt.result.path.suffix.lower().lstrip(".") or "m4a"
             staged = temp_dir / f"source.{ext}"
@@ -407,6 +445,23 @@ async def _renew_lease(
             LOGGER.exception("failed to renew source lock %s", lock_name)
 
 
+async def _watch_cancel(
+    store: Store,
+    name: str,
+    cancel_event: threading.Event,
+) -> None:
+    while not cancel_event.is_set():
+        try:
+            if await store.is_cancel_requested(name):
+                cancel_event.set()
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.exception("failed to check cancellation for %s", name)
+        await asyncio.sleep(1)
+
+
 async def ensure_source(
     job: dict[str, Any],
     source_key: str,
@@ -416,9 +471,13 @@ async def ensure_source(
     reporter: ProgressReporter,
     metadata_db: MetadataDatabase,
     download_url: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     network_url = download_url or canonical_url
     deadline = time.monotonic() + settings.job_timeout
+    if cancel_event is None:
+        cancel_event = threading.Event()
+    request_key_value = str(job.get("request_key") or "")
 
     async def use_source(source: dict[str, Any]) -> dict[str, Any]:
         await store.mark_source_access(source_key)
@@ -426,6 +485,10 @@ async def ensure_source(
         return source
 
     while True:
+        if cancel_event.is_set() or (
+            request_key_value and await store.is_cancel_requested(request_key_value)
+        ):
+            raise JobCancelledError()
         source = await store.get_source(source_key)
         if _source_is_ready(source):
             assert source is not None
@@ -433,7 +496,6 @@ async def ensure_source(
         lock_name = store.source_lock_name(source_key)
         lock = await store.acquire_lock(lock_name, settings.source_lock_ttl)
         if lock:
-            cancel_event = threading.Event()
             heartbeat = asyncio.create_task(
                 _renew_lease(
                     store,
@@ -479,6 +541,10 @@ async def ensure_source(
 
         while time.monotonic() < deadline:
             await asyncio.sleep(2)
+            if cancel_event.is_set() or (
+                request_key_value and await store.is_cancel_requested(request_key_value)
+            ):
+                raise JobCancelledError()
             source = await store.get_source(source_key)
             if _source_is_ready(source):
                 assert source is not None
@@ -525,6 +591,7 @@ async def _derive(
     settings: Settings,
     store: Store,
     reporter: ProgressReporter,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     source_path = Path(str(source["source_path"]))
     info = await probe_media(source_path, settings)
@@ -553,6 +620,8 @@ async def _derive(
         _int_or_none(job.get("episode")),
     )
     output_path = job_dir / filename
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError()
     if plan.copy_source:
         await asyncio.to_thread(hardlink_or_copy, source_path, output_path)
     elif plan.command:
@@ -566,7 +635,10 @@ async def _derive(
             reporter,
             str(job["request_key"]),
             plan.stage,
+            cancel_event=cancel_event,
         )
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError()
 
     size = output_path.stat().st_size
     now = iso(utcnow())
@@ -606,8 +678,11 @@ async def _process_job(
 ) -> None:
     source_key = str(job["source_key"])
     canonical_url = str(job["canonical_url"])
+    request_key_value = str(job["request_key"])
     reporter = ProgressReporter(settings)
     source_active = False
+    cancel_event = threading.Event()
+    cancel_watch = asyncio.create_task(_watch_cancel(store, request_key_value, cancel_event))
     try:
         source = await ensure_source(
             job,
@@ -618,6 +693,7 @@ async def _process_job(
             reporter,
             metadata_db,
             download_url=str(job.get("url") or canonical_url),
+            cancel_event=cancel_event,
         )
         source_active = True
         job["source_active"] = True
@@ -638,16 +714,25 @@ async def _process_job(
         )
         await _save_job(store, job)
         async with transcode_sem:
-            await _derive(job, source, settings, store, reporter)
+            await _derive(job, source, settings, store, reporter, cancel_event)
     except asyncio.CancelledError:
         await asyncio.shield(_fail_job(store, job, JobCancelledError()))
         raise
+    except LeaseLostError as exc:
+        if cancel_event.is_set() or await store.is_cancel_requested(request_key_value):
+            await _fail_job(store, job, JobCancelledError())
+            return
+        await _fail_job(store, job, exc)
     except MediaLoaderError as exc:
         await _fail_job(store, job, exc)
     except Exception as exc:
         LOGGER.exception("unexpected job error")
         await _fail_job(store, job, exc)
     finally:
+        cancel_watch.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await cancel_watch
+        await store.clear_cancel(request_key_value)
         reporter.close()
         if source_active:
             await store.decr_active(source_key)
@@ -822,6 +907,8 @@ async def _process_collection(
     try:
         entries = [item for item in collection.get("episodes") or [] if isinstance(item, dict)]
         for episode in entries:
+            if await store.is_cancel_requested(collection_key):
+                raise JobCancelledError("collection job cancelled")
             request_key_value = str(episode["request_key"])
             existing = await store.get_job(request_key_value)
             output_path = str((existing or {}).get("output_path") or "")
@@ -914,8 +1001,22 @@ async def _process_collection(
         )
         collection["progress"] = {"percent": None, "stage": "failed"}
         collection["current"] = None
+        await store.clear_cancel(collection_key)
         await asyncio.shield(collections.save(collection))
         raise
+    except JobCancelledError:
+        collection.update(
+            status="failed",
+            stage="failed",
+            error="collection job cancelled",
+            error_code="job_cancelled",
+            finished_at=iso(utcnow()),
+        )
+        collection["progress"] = {"percent": None, "stage": "failed"}
+        collection["current"] = None
+        await store.clear_cancel(collection_key)
+        await collections.save(collection)
+        return
     except Exception as exc:
         LOGGER.exception("collection %s failed", collection_key)
         collection.update(

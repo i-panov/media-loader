@@ -105,6 +105,8 @@ class Settings(BaseSettings):
     proxy_url: str = ""
     ytdlp_socket_timeout: int = 15
     ytdlp_youtube_player_clients: str = "default,tv_embedded,web_embedded,mweb,android_vr"
+    # 0 — без ограничения; иначе source скачивается не выше указанной высоты.
+    max_source_height: int = Field(default=0, ge=0)
 
     default_video_format: str = "mp4"
     default_audio_format: str = "mp3"

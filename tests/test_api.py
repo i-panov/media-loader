@@ -108,6 +108,42 @@ async def test_source_cache_hit_returns_file(settings: Settings) -> None:
     await redis.aclose()
 
 
+async def test_cancel_video_sets_flag_and_is_idempotent(settings: Settings) -> None:
+    redis: Any = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = Store(redis, settings)
+    await store.save_job(
+        {
+            "request_key": "running-job",
+            "source_key": "source",
+            "status": "downloading_source",
+            "stage": "downloading",
+        }
+    )
+    await store.save_job(
+        {
+            "request_key": "ready-job",
+            "source_key": "source",
+            "status": "ready",
+            "stage": "ready",
+        }
+    )
+    app, client, _ = await _client(settings, redis)
+    async with app.router.lifespan_context(app):
+        response = await client.post("/videos/running-job/cancel")
+        assert response.status_code == 202
+        assert response.json()["status"] == "cancelling"
+        assert await store.is_cancel_requested("running-job") is True
+
+        response = await client.post("/videos/ready-job/cancel")
+        assert response.status_code == 200
+        assert await store.is_cancel_requested("ready-job") is False
+
+        response = await client.post("/videos/missing/cancel")
+        assert response.status_code == 404
+    await client.aclose()
+    await redis.aclose()
+
+
 async def test_metadata_only_from_cache_does_not_enqueue(settings: Settings) -> None:
     redis: Any = fakeredis.aioredis.FakeRedis(decode_responses=True)
     url = "https://example.com/video"
